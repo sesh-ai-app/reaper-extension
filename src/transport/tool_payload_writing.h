@@ -130,18 +130,19 @@ namespace sesh_ai::transport {
 	// rather than reached for: that one is `daw`'s and takes the two bounds in the order
 	// its own fields need, and a transport header reaching into another namespace's
 	// `detail` for three lines is a coupling worth not having.
+	//
+	// Bounded as a view and built once in the return statement, because the named
+	// local, `resize`, and return form miscompiles under MSVC 14.52 at /O2 — see
+	// `detail::within_schema_bounds` in `tool_executor.h` (task 36 checkpoint). Do not
+	// simplify it back.
 	inline std::string within_written_bounds(
 		std::string_view value,
 		std::string_view substitute_when_empty,
 		std::size_t maximum_length)
 	{
-		std::string bounded{value.empty() ? substitute_when_empty : value};
+		const std::string_view chosen = value.empty() ? substitute_when_empty : value;
 
-		if (bounded.size() > maximum_length) {
-			bounded.resize(maximum_length);
-		}
-
-		return bounded;
+		return std::string{chosen.substr(0, maximum_length)};
 	}
 
 	// `#RRGGBB`, which is the exact inverse of `ToolInputReader::optional_color`'s parse.

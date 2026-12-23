@@ -532,19 +532,18 @@ namespace sesh_ai::daw::tools
 
 	namespace detail
 	{
+		// Bounded as a view and built once in the return statement, because the named
+		// local, `resize`, and return form miscompiles under MSVC 14.52 at /O2 — see
+		// `detail::within_schema_bounds` in `tool_executor.h` (task 36 checkpoint). Do
+		// not simplify it back.
 		inline std::string bounded_fx_string(
 			std::string_view value,
 			std::string_view substitute_when_empty,
 			std::size_t maximum_length)
 		{
-			std::string bounded{value.empty() ? substitute_when_empty : value};
+			const std::string_view chosen = value.empty() ? substitute_when_empty : value;
 
-			if (bounded.size() > maximum_length)
-			{
-				bounded.resize(maximum_length);
-			}
-
-			return bounded;
+			return std::string{chosen.substr(0, maximum_length)};
 		}
 
 		// A `maxLength` with no `minLength`: empty stays empty rather than gaining a

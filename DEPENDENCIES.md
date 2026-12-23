@@ -698,6 +698,24 @@ cmake -S . -B build \
   -DSESH_AI_REQUIRE_EXTENSION_LIBRARY=ON
 ```
 
+### MSVC 14.52 miscompiles one string-bounding form
+
+The Windows leg is not pinned to a toolset, and `windows-2025` moved to MSVC
+14.52.37025 (cl 19.52.37032). At /O2 that compiler miscompiled the three helpers
+that bound a string to a schema `maxLength`: a named `std::string` built from
+`value.empty() ? substitute : value`, shortened with `resize`, and returned. Once
+inlined into an aggregate or `std::variant` initialiser, callers got a string whose
+small-string buffer held a heap pointer, and 12 FX and item tests crashed or read
+garbage. The same code passed in a 14.52 Debug build and under clang-cl with the
+14.52 STL, and passed with 14.51.
+
+The helpers (`detail::within_schema_bounds` in `src/daw/tool_executor.h`,
+`detail::bounded_fx_string` in `src/daw/tools/fx_tools.h`, and
+`within_written_bounds` in `src/transport/tool_payload_writing.h`) now bound the
+`std::string_view` with `substr` and construct the string once in the return
+statement. Each carries a comment saying not to restore the old form. The CI
+compiler stays unpinned on purpose, so a later toolset is tested as it arrives.
+
 ## Supported platforms
 
 | Platform | Floor | Set by |
