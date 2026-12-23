@@ -362,6 +362,34 @@ jobs:
 
           echo "VCPKG_ROOT=${vcpkg_root}" >> "${GITHUB_ENV}"
 
+      # TEMPORARY DIAGNOSTIC — remove before merging PR #16 (task 36).
+      #
+      # 12 FX and item tests fail on windows-2025 and nowhere else. The test sources
+      # are byte-identical to `main`, which passed on 7 November, and two Windows
+      # inputs have changed since: the compiler (MSVC 14.51.36231 then, 14.52.37025
+      # now) and the vcpkg triplet (`x64-windows` then, `x64-windows-static-md`
+      # now). This step and the Debug step after the suite separate the two.
+      #
+      # This one keeps the new compiler and puts back the old triplet. It runs before
+      # "Configure CMake" because that configure clones the REAPER SDK into
+      # third_party/, and with no SDK this configure creates only the test target:
+      # no CEF, no Socket.IO client, and no static-OpenSSL check to refuse the
+      # `x64-windows` OpenSSL DLL. If the FX and item tests pass here, the triplet is
+      # what triggers the failure. If they fail here too, the triplet is cleared.
+      - name: "Diagnostic (temporary): FX and item tests on x64-windows"
+        if: runner.os == 'Windows'
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -o errexit
+          set -o nounset
+
+          cmake -S . -B build-diagnostic-dynamic-triplet \
+            -DCMAKE_BUILD_TYPE=Release \
+            -DVCPKG_TARGET_TRIPLET=x64-windows
+          cmake --build build-diagnostic-dynamic-triplet --config Release --target sesh_ai_tests --parallel 4
+          ./build-diagnostic-dynamic-triplet/bin/Release/sesh_ai_tests.exe "[fx_tools],[item_tools]"
+
       # Step 2. The two REQUIRE options are the point of this line: everything
       # configuration is willing to skip on a developer machine is a failure here,
       # so a build with no shared library or no SDK cannot pass. CEF needs no
@@ -428,6 +456,25 @@ jobs:
       # a green run that tested nothing.
       - name: Run the Catch2 suite
         run: ctest --test-dir build --build-config Release --output-on-failure --no-tests=error
+
+      # TEMPORARY DIAGNOSTIC — remove before merging PR #16 (task 36).
+      #
+      # The other half of the step before "Configure CMake": the same tree, the same
+      # compiler, and the same `x64-windows-static-md` libraries, built Debug (no
+      # optimisation, and the debug CRT's checked iterators). If the FX and item
+      # tests pass here and fail in Release, the failure depends on the optimiser
+      # rather than on the source. `!cancelled()` so it still runs after the suite
+      # above fails, which is the case it exists for.
+      - name: "Diagnostic (temporary): FX and item tests in a Debug build"
+        if: ${{ !cancelled() && runner.os == 'Windows' }}
+        continue-on-error: true
+        shell: bash
+        run: |
+          set -o errexit
+          set -o nounset
+
+          cmake --build build --config Debug --target sesh_ai_tests --parallel 4
+          ./build/bin/Debug/sesh_ai_tests.exe "[fx_tools],[item_tools]"
 
       # The floors stop being aspirational here.
       #
