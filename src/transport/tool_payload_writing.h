@@ -73,6 +73,8 @@
 #include <utility>
 #include <vector>
 
+#include <compiler_workarounds.h>
+
 namespace sesh_ai::transport {
 
 	// ---------------------------------------------------------------------------
@@ -131,19 +133,23 @@ namespace sesh_ai::transport {
 	// its own fields need, and a transport header reaching into another namespace's
 	// `detail` for three lines is a coupling worth not having.
 	//
-	// Bounded as a view and built once in the return statement, because the named
-	// local, `resize`, and return form miscompiles under MSVC 14.52 at /O2 — see
-	// `detail::within_schema_bounds` in `tool_executor.h` (task 36 checkpoint). Do not
-	// simplify it back.
-	inline std::string within_written_bounds(
+	// Kept out of MSVC 14.52's optimizer, which miscompiles this shape of helper once it
+	// is inlined into an initialiser — see `compiler_workarounds.h`.
+	SESH_AI_MSVC_OPTIMIZATION_OFF
+	SESH_AI_MSVC_NOINLINE inline std::string within_written_bounds(
 		std::string_view value,
 		std::string_view substitute_when_empty,
 		std::size_t maximum_length)
 	{
-		const std::string_view chosen = value.empty() ? substitute_when_empty : value;
+		std::string bounded{value.empty() ? substitute_when_empty : value};
 
-		return std::string{chosen.substr(0, maximum_length)};
+		if (bounded.size() > maximum_length) {
+			bounded.resize(maximum_length);
+		}
+
+		return bounded;
 	}
+	SESH_AI_MSVC_OPTIMIZATION_ON
 
 	// `#RRGGBB`, which is the exact inverse of `ToolInputReader::optional_color`'s parse.
 	//

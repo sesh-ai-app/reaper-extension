@@ -245,6 +245,7 @@
 #include <variant>
 #include <vector>
 
+#include <compiler_workarounds.h>
 #include <daw/cycle_detector.h>
 #include <daw/object_resolver.h>
 #include <daw/render_coordinator.h>
@@ -363,23 +364,24 @@ namespace sesh_ai::daw
 	{
 		// Clamps to a schema maximum and substitutes for an empty value, in one place.
 		//
-		// The view is bounded first and the string is built once, in the return
-		// statement. Do not rewrite this as a named `std::string` built from the
-		// conditional, shortened with `resize`, and returned: MSVC 14.52 (cl 19.52.37032)
-		// miscompiles that form at /O2 once it is inlined into an aggregate or variant
-		// initialiser, and the caller receives a string whose small-string buffer holds
-		// a heap pointer. Debug and clang-cl with the same STL were correct. Found at the
-		// reaper-extension spec's task 36 checkpoint; the same rewrite is in
-		// `fx_tools.h` and `tool_payload_writing.h`.
-		inline std::string within_schema_bounds(
+		// Kept out of MSVC 14.52's optimizer, which miscompiles it once inlined into the
+		// initialisers below — see `compiler_workarounds.h`.
+		SESH_AI_MSVC_OPTIMIZATION_OFF
+		SESH_AI_MSVC_NOINLINE inline std::string within_schema_bounds(
 			std::string_view value,
 			std::string_view substitute_when_empty,
 			std::size_t maximum_length)
 		{
-			const std::string_view chosen = value.empty() ? substitute_when_empty : value;
+			std::string bounded{value.empty() ? substitute_when_empty : value};
 
-			return std::string{chosen.substr(0, maximum_length)};
+			if (bounded.size() > maximum_length)
+			{
+				bounded.resize(maximum_length);
+			}
+
+			return bounded;
 		}
+		SESH_AI_MSVC_OPTIMIZATION_ON
 	}
 
 	// ---------------------------------------------------------------------------

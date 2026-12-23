@@ -210,6 +210,7 @@
 #include <variant>
 #include <vector>
 
+#include <compiler_workarounds.h>
 #include <context/project_context_builder.h>
 #include <context/structural_role.h>
 #include <daw/alias_store.h>
@@ -633,7 +634,13 @@ namespace sesh_ai::daw::tools
 		// A string bounded to what a schema accepts. Truncated rather than dropped: a
 		// name too long for the contract is still the name of a track the producer is
 		// looking at.
-		inline std::string bounded_track_state_string(const std::string& text, std::size_t maximum_length)
+		//
+		// Kept out of MSVC 14.52's optimizer, which miscompiles this shape of helper once
+		// it is inlined into an initialiser — see `compiler_workarounds.h`.
+		SESH_AI_MSVC_OPTIMIZATION_OFF
+		SESH_AI_MSVC_NOINLINE inline std::string bounded_track_state_string(
+			const std::string& text,
+			std::size_t maximum_length)
 		{
 			if (text.size() <= maximum_length)
 			{
@@ -642,6 +649,7 @@ namespace sesh_ai::daw::tools
 
 			return text.substr(0, maximum_length);
 		}
+		SESH_AI_MSVC_OPTIMIZATION_ON
 
 		// The framework's shape for "this went wrong", from one reason.
 		//

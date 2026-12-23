@@ -72,6 +72,8 @@
 #include <string_view>
 #include <vector>
 
+#include <compiler_workarounds.h>
+
 namespace sesh_ai::transport {
 
 	// How many files the bundle holds, and how they divide. Spelled here so the
@@ -510,10 +512,15 @@ namespace sesh_ai::transport {
 	// Truncation rather than refusal, for every field except the failure list: a
 	// project name long enough to overflow the error payload's `envelopeType` is not a
 	// reason to withhold the error.
-	inline std::string truncate_to_length(std::string_view value, std::size_t maximum_length)
+	//
+	// Kept out of MSVC 14.52's optimizer, which miscompiles this shape of helper once it
+	// is inlined into an initialiser — see `compiler_workarounds.h`.
+	SESH_AI_MSVC_OPTIMIZATION_OFF
+	SESH_AI_MSVC_NOINLINE inline std::string truncate_to_length(std::string_view value, std::size_t maximum_length)
 	{
 		return std::string{value.substr(0, value.size() < maximum_length ? value.size() : maximum_length)};
 	}
+	SESH_AI_MSVC_OPTIMIZATION_ON
 
 	// The character budget stream-error.schema.json allows for a rendered failure
 	// list, and for the two other string fields the error payload carries.

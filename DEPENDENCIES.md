@@ -698,23 +698,40 @@ cmake -S . -B build \
   -DSESH_AI_REQUIRE_EXTENSION_LIBRARY=ON
 ```
 
-### MSVC 14.52 miscompiles one string-bounding form
+### MSVC 14.52 miscompiles the inlined string-bounding helpers
 
 The Windows leg is not pinned to a toolset, and `windows-2025` moved to MSVC
-14.52.37025 (cl 19.52.37032). At /O2 that compiler miscompiled the three helpers
-that bound a string to a schema `maxLength`: a named `std::string` built from
-`value.empty() ? substitute : value`, shortened with `resize`, and returned. Once
-inlined into an aggregate or `std::variant` initialiser, callers got a string whose
-small-string buffer held a heap pointer, and 12 FX and item tests crashed or read
-garbage. The same code passed in a 14.52 Debug build and under clang-cl with the
-14.52 STL, and passed with 14.51.
+14.52.37025 (cl 19.52.37032). At /O2 that compiler miscompiles the small helpers
+that bound a string to a schema `maxLength` and return it by value, once they are
+inlined into an aggregate, constructor, or `std::variant` initialiser. Callers get a
+string whose small-string buffer holds garbage: error codes read as control
+characters and described results lose their names.
 
-The helpers (`detail::within_schema_bounds` in `src/daw/tool_executor.h`,
-`detail::bounded_fx_string` in `src/daw/tools/fx_tools.h`, and
-`within_written_bounds` in `src/transport/tool_payload_writing.h`) now bound the
-`std::string_view` with `substr` and construct the string once in the return
-statement. Each carries a comment saying not to restore the old form. The CI
-compiler stays unpinned on purpose, so a later toolset is tested as it arrives.
+It is the optimizer, not one spelling of the helpers. The same sources pass in a
+14.52 Debug build, under clang-cl with the 14.52 STL, under 14.51, and on GCC and
+Apple Clang. With the helpers written as a named `std::string`, `resize`, and
+return, 12 of 1,124 tests failed; rewriting them to build the string from
+`std::string_view::substr` moved the bug rather than removing it, and 144 failed.
+
+So the bodies stay as they were and the compiler is kept away from them instead.
+`src/compiler_workarounds.h` defines `SESH_AI_MSVC_NOINLINE` (`__declspec(noinline)`)
+and a `SESH_AI_MSVC_OPTIMIZATION_OFF`/`_ON` pair (`#pragma optimize("", off)` and
+`on`), all three empty unless the compiler is cl 19.52 or later and not clang-cl.
+Every helper of this shape carries both: `detail::within_schema_bounds` in
+`src/daw/tool_executor.h`, `detail::bounded_fx_string` and
+`detail::bounded_optional_fx_string` in `src/daw/tools/fx_tools.h`,
+`detail::bounded_item_string` in `src/daw/tools/item_tools.h`,
+`marker_region_detail::within_name_bounds` in `src/daw/tools/marker_region_tools.h`,
+`detail::bounded_track_state_string` in `src/daw/tools/track_state_tools.h`,
+`compose_agent_undo_description` and `normalise_undo_entry_description` in
+`src/daw/undo_manager.h`, `truncate_to_length` in `src/transport/schema_validator.h`,
+and `within_written_bounds` in `src/transport/tool_payload_writing.h`. The helpers
+are a copy and a length check each, so an unoptimised, uninlined call costs nothing
+measurable, and callers are compiled as before.
+
+Remove the header and its uses once a fixed MSVC release is out and the Windows CI
+leg passes on it with the macros defined empty. The CI compiler stays unpinned on
+purpose, so a later toolset is tested as it arrives.
 
 ## Supported platforms
 
