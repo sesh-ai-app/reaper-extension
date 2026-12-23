@@ -78,8 +78,10 @@ set(SESH_AI_WINDOWS_NT_FLOOR "0x0A00" CACHE STRING
 # build vcpkg launches is a child process of this configure, so each inherits it.
 # It also reaches ports that are not CMake-based, where
 # VCPKG_OSX_DEPLOYMENT_TARGET is known not to apply at all (microsoft/vcpkg#10038)
-# — clang reads the environment variable directly. None of this repository's three
-# ports is autotools today, but the next one might be.
+# — clang reads the environment variable directly. OpenSSL is such a port: vcpkg
+# builds it with OpenSSL's own Perl Configure and make, not CMake. Its libssl.a and
+# libcrypto.a objects were read with `otool -l` when it was added, and every one
+# carries minos 13.0.
 #
 # Set unconditionally rather than only when absent, on purpose: an inherited value
 # that disagreed with the cache variable would mean the extension and its
@@ -151,6 +153,38 @@ else()
 	endif()
 
 	unset(sesh_ai_vcpkg_candidate_root)
+endif()
+
+# Static vcpkg libraries on Windows unless a triplet is named, because of OpenSSL.
+#
+# vcpkg's default Windows triplet, `x64-windows`, builds every port as a DLL. For
+# OpenSSL that is libssl-3-x64.dll and libcrypto-3-x64.dll, imported by the
+# extension, and an imported DLL is resolved through the host process's search
+# path. The host is REAPER, so the loader would look beside reaper.exe, not find
+# them, and refuse to load the extension before any of its code ran — the problem
+# task 32.2 solved for libcef.dll by delay-loading it. OpenSSL has no reason to be
+# delay-loaded: it is small, and linked in it is simply part of the extension. So
+# it is static, and on Windows that is a property of the triplet.
+#
+# `-static-md` is the triplet the release workflow already names: static libraries
+# against the dynamic CRT, which is what CEF's wrapper is moved to further down. A
+# configure that names a triplet, through -DVCPKG_TARGET_TRIPLET or vcpkg's own
+# VCPKG_DEFAULT_TRIPLET, keeps it, and the OpenSSL check in "Dependency: OpenSSL"
+# refuses one that hands the library an OpenSSL DLL. Set before project(), because
+# that is when the toolchain reads it.
+if(SESH_AI_VCPKG_ACTIVE AND CMAKE_HOST_WIN32
+	AND NOT DEFINED VCPKG_TARGET_TRIPLET AND NOT DEFINED ENV{VCPKG_DEFAULT_TRIPLET})
+	if("$ENV{PROCESSOR_ARCHITECTURE}" STREQUAL "ARM64")
+		set(sesh_ai_default_windows_triplet "arm64-windows-static-md")
+	else()
+		set(sesh_ai_default_windows_triplet "x64-windows-static-md")
+	endif()
+
+	set(VCPKG_TARGET_TRIPLET "${sesh_ai_default_windows_triplet}" CACHE STRING
+		"vcpkg triplet; static libraries on Windows so OpenSSL is linked into the extension"
+	)
+
+	unset(sesh_ai_default_windows_triplet)
 endif()
 
 if(SESH_AI_VCPKG_ACTIVE)
@@ -478,30 +512,128 @@ endif()
 # branch pin is not reproducible and fails the OSSF Scorecard
 # Pinned-Dependencies check.
 #
-# Declaring is free — nothing is downloaded until a FetchContent_MakeAvailable
-# call, which waits until there are transport sources to link against. Leaving it
-# declared but unpopulated is what lets a contributor with no vcpkg configure,
-# build, and run the whole Catch2 suite without touching the network. The
-# TLS-enabled target also needs OpenSSL, which the transport work will add.
+# Four source archives, not one clone. The library vendors websocketpp, asio and
+# rapidjson as git submodules, and GitHub's archive of a commit leaves submodule
+# directories empty, so each is fetched as its own archive at the commit the pin
+# records for it (task 35.1 read them, and DEPENDENCIES.md lists them). Each is
+# verified against its SHA-256 before it is extracted, the same way Catch2 is
+# below. A git clone with GIT_SUBMODULES_RECURSE was the earlier declaration; it
+# checked nothing but the commit SHA of the top repository, and a submodule's
+# commit only through that.
+#
+# The three submodules are populated rather than added: SOURCE_SUBDIR names a
+# directory none of them has, so FetchContent_MakeAvailable extracts them and
+# runs none of their CMakeLists.txt, and their headers are put on the library's
+# include path by hand (see "The Socket.IO client, built" further down).
+#
+# Declaring is free. Nothing is downloaded until FetchContent_MakeAvailable, which
+# runs only in a configure that creates the shared library, so a contributor with
+# no vcpkg still configures, builds, and runs the whole Catch2 suite without
+# touching the network or needing OpenSSL.
 # ---------------------------------------------------------------------------
 
 set(SESH_AI_SOCKET_IO_CLIENT_VERSION "3.1.0+3b7be7e (unreleased master)")
+# Moving this pin means re-checking cmake/patches/socket-io-client-verify-peer.patch
+# against the new commit; see "The certificate patch" below.
 set(SESH_AI_SOCKET_IO_CLIENT_COMMIT "3b7be7e4173b5bdeed393966e3274f65d513a280")
+set(SESH_AI_SOCKET_IO_CLIENT_ARCHIVE_SHA256 "2137d2a1c3615e8f34742255c89d3bb1499fcfde6fbd917e3fbd0fd547d02ee8")
+
+# The submodule commits recorded in the pinned commit's tree, at lib/websocketpp,
+# lib/asio and lib/rapidjson. Moving the pin means reading these again from the new
+# commit's tree and replacing the digests.
+set(SESH_AI_WEBSOCKETPP_COMMIT "56123c87598f8b1dd471be83ca841ceae07f95ba")
+set(SESH_AI_WEBSOCKETPP_ARCHIVE_SHA256 "56a040dd99e7e58e0513204030e5af5e94750a3d80b176b16bf8e3a837b40f0a")
+set(SESH_AI_ASIO_COMMIT "230c0d2ae035c5ce1292233fcab03cea0d341264")
+set(SESH_AI_ASIO_ARCHIVE_SHA256 "09566f5296692d042358bee4211d126cef3d5062a8fa86829d2962ac0e538a34")
+set(SESH_AI_RAPIDJSON_COMMIT "a36110e11874bcf35af854940e0ce910c19a8b49")
+set(SESH_AI_RAPIDJSON_ARCHIVE_SHA256 "3c9995d06ec49fa0d47d31e2abaf6aadc08395c98ab08b844e837a22ffc493fd")
+
+# The certificate patch (decision D7). At the pin the library's TLS setup verifies
+# nothing, so this patch sets verify_peer, checks the host name against the
+# certificate, and calls the extension's trust-root hook. It is written against
+# this exact commit: RE-CHECK IT WHENEVER THE PIN MOVES. A hunk that no longer
+# matches the fetched source exactly once fails the configure step, by design, so
+# a moved pin cannot quietly build an unverified client. Applied by
+# cmake/ApplySourcePatch.cmake, which is CMake alone so that it runs on every CI
+# leg; DEPENDENCIES.md, "The certificate patch", says why.
+#
+# The patch's digest is part of the command, so editing the patch changes the
+# command and FetchContent applies the new version on the next configure.
+set(SESH_AI_SOCKET_IO_CLIENT_PATCH
+	"${CMAKE_CURRENT_SOURCE_DIR}/cmake/patches/socket-io-client-verify-peer.patch"
+)
+file(SHA256 "${SESH_AI_SOCKET_IO_CLIENT_PATCH}" SESH_AI_SOCKET_IO_CLIENT_PATCH_SHA256)
 
 include(FetchContent)
 
 FetchContent_Declare(sesh_ai_socket_io_client
-	GIT_REPOSITORY "https://github.com/socketio/socket.io-client-cpp.git"
-	GIT_TAG "${SESH_AI_SOCKET_IO_CLIENT_COMMIT}"
-	GIT_SUBMODULES_RECURSE ON
-	GIT_SHALLOW OFF
+	URL "https://github.com/socketio/socket.io-client-cpp/archive/${SESH_AI_SOCKET_IO_CLIENT_COMMIT}.tar.gz"
+	URL_HASH "SHA256=${SESH_AI_SOCKET_IO_CLIENT_ARCHIVE_SHA256}"
+	DOWNLOAD_EXTRACT_TIMESTAMP FALSE
+	PATCH_COMMAND "${CMAKE_COMMAND}"
+		"-DSESH_AI_PATCH_FILE=${SESH_AI_SOCKET_IO_CLIENT_PATCH}"
+		"-DSESH_AI_PATCH_SOURCE_DIRECTORY=<SOURCE_DIR>"
+		"-DSESH_AI_PATCH_EXPECTED_SHA256=${SESH_AI_SOCKET_IO_CLIENT_PATCH_SHA256}"
+		-P "${CMAKE_CURRENT_SOURCE_DIR}/cmake/ApplySourcePatch.cmake"
+)
+
+FetchContent_Declare(sesh_ai_websocketpp
+	URL "https://github.com/zaphoyd/websocketpp/archive/${SESH_AI_WEBSOCKETPP_COMMIT}.tar.gz"
+	URL_HASH "SHA256=${SESH_AI_WEBSOCKETPP_ARCHIVE_SHA256}"
+	DOWNLOAD_EXTRACT_TIMESTAMP FALSE
+	SOURCE_SUBDIR "sesh-ai-headers-only"
+)
+
+FetchContent_Declare(sesh_ai_asio
+	URL "https://github.com/chriskohlhoff/asio/archive/${SESH_AI_ASIO_COMMIT}.tar.gz"
+	URL_HASH "SHA256=${SESH_AI_ASIO_ARCHIVE_SHA256}"
+	DOWNLOAD_EXTRACT_TIMESTAMP FALSE
+	SOURCE_SUBDIR "sesh-ai-headers-only"
+)
+
+FetchContent_Declare(sesh_ai_rapidjson
+	URL "https://github.com/miloyip/rapidjson/archive/${SESH_AI_RAPIDJSON_COMMIT}.tar.gz"
+	URL_HASH "SHA256=${SESH_AI_RAPIDJSON_ARCHIVE_SHA256}"
+	DOWNLOAD_EXTRACT_TIMESTAMP FALSE
+	SOURCE_SUBDIR "sesh-ai-headers-only"
 )
 
 message(STATUS
 	"Sesh AI extension: Socket.IO client pinned to socket.io-client-cpp ${SESH_AI_SOCKET_IO_CLIENT_VERSION} "
 	"commit ${SESH_AI_SOCKET_IO_CLIENT_COMMIT} "
-	"(declared, populated once there are transport sources — see DEPENDENCIES.md)"
+	"(fetched and built with SIO_TLS for the shared library only — see DEPENDENCIES.md)"
 )
+
+# ---------------------------------------------------------------------------
+# Dependency: OpenSSL
+#
+# The TLS stack under the Socket.IO client: asio's SSL support is written against
+# OpenSSL, and socket.io-client-cpp creates its TLS target, sioclient_tls, only when
+# find_package(OpenSSL) succeeds. Pinned in vcpkg.json like the other ports, and
+# linked into the shared library alone. The Catch2 suite never links it, so a
+# configure with no vcpkg and no OpenSSL still builds and runs the suite.
+#
+# Static on every platform. On macOS and Linux that is what vcpkg's default
+# triplets build; on Windows the triplet is chosen near the top of this file, and
+# the reason is there: an OpenSSL DLL imported by the extension is looked for
+# beside REAPER and not found. OPENSSL_USE_STATIC_LIBS asks for the same thing of
+# a system OpenSSL, and makes vcpkg's wrapper warn when the port was built as DLLs.
+# The check where the library is created refuses one anyway, because a warning is
+# not a guarantee.
+#
+# QUIET, like the JSON lookups: a missing OpenSSL is reported in the list of what
+# the shared library cannot be built without, below.
+# ---------------------------------------------------------------------------
+
+set(OPENSSL_USE_STATIC_LIBS TRUE)
+
+find_package(OpenSSL 3 QUIET)
+
+if(OPENSSL_FOUND)
+	message(STATUS "Sesh AI extension: OpenSSL ${OPENSSL_VERSION}")
+else()
+	message(STATUS "Sesh AI extension: OpenSSL 3 not found (declared in vcpkg.json)")
+endif()
 
 # ---------------------------------------------------------------------------
 # Dependency: CEF binary distribution
@@ -1160,6 +1292,12 @@ if(NOT nlohmann_json_schema_validator_FOUND)
 	)
 endif()
 
+if(NOT OPENSSL_FOUND)
+	list(APPEND SESH_AI_LIBRARY_MISSING_PREREQUISITES
+		"OpenSSL 3, which the Socket.IO client's TLS is built against (declared in vcpkg.json — configure with a vcpkg toolchain)"
+	)
+endif()
+
 if(NOT SESH_AI_REAPER_SDK_FOUND)
 	list(APPEND SESH_AI_LIBRARY_MISSING_PREREQUISITES
 		"the REAPER extension SDK (configure with -DSESH_AI_DOWNLOAD_REAPER_SDK=ON)"
@@ -1279,9 +1417,9 @@ if(NOT SESH_AI_LIBRARY_MISSING_PREREQUISITES)
 	#
 	# `/MT` is the static CRT, and CEF applies it to libcef_dll_wrapper. Nothing
 	# else in this build uses it: MSVC's CMake default for a Release build is the
-	# dynamic CRT, and both vcpkg triplets in play resolve to it too — plain
-	# `x64-windows` in CI, `x64-windows-static-md` for a release, the `-md` suffix
-	# meaning static libraries against the *dynamic* CRT. Mixing the two is
+	# dynamic CRT, and so does the vcpkg triplet, `x64-windows-static-md` in CI and
+	# for a release (chosen near the top of this file), the `-md` suffix meaning
+	# static libraries against the *dynamic* CRT. Mixing the two is
 	# LNK2038, a hard link error rather than a warning. So the wrapper is moved to
 	# `/MD` to match everything around it, instead of moving everything to `/MT`.
 	#
@@ -1539,6 +1677,187 @@ if(SESH_AI_LIBRARY_MISSING_PREREQUISITES)
 
 	unset(sesh_ai_library_missing_prerequisites_report)
 else()
+	# -----------------------------------------------------------------------
+	# OpenSSL is static, checked rather than assumed
+	#
+	# See "Dependency: OpenSSL" above for why. vcpkg names no linkage anywhere the
+	# configure can read it, so the check is on what was found. On Windows an import
+	# library and a static one are both .lib, and what tells them apart is the DLL an
+	# import library comes with, in the bin/ beside the include/ that was found. On
+	# macOS and Linux a static library is a .a.
+	# -----------------------------------------------------------------------
+	set(sesh_ai_openssl_shared_evidence "")
+
+	if(SESH_AI_PLATFORM_WINDOWS)
+		get_filename_component(sesh_ai_openssl_root "${OPENSSL_INCLUDE_DIR}" DIRECTORY)
+		file(GLOB sesh_ai_openssl_shared_evidence
+			"${sesh_ai_openssl_root}/bin/libssl*.dll"
+			"${sesh_ai_openssl_root}/bin/libcrypto*.dll"
+		)
+		unset(sesh_ai_openssl_root)
+	else()
+		foreach(sesh_ai_openssl_library IN LISTS OPENSSL_SSL_LIBRARY OPENSSL_CRYPTO_LIBRARY)
+			if(sesh_ai_openssl_library MATCHES "^(optimized|debug|general)$")
+				continue()
+			endif()
+
+			if(NOT sesh_ai_openssl_library MATCHES "\\${CMAKE_STATIC_LIBRARY_SUFFIX}$")
+				list(APPEND sesh_ai_openssl_shared_evidence "${sesh_ai_openssl_library}")
+			endif()
+		endforeach()
+		unset(sesh_ai_openssl_library)
+	endif()
+
+	if(sesh_ai_openssl_shared_evidence)
+		message(FATAL_ERROR
+			"Sesh AI extension: the OpenSSL found is a shared library (${sesh_ai_openssl_shared_evidence}), "
+			"and the extension links OpenSSL statically: REAPER loads the extension, and an OpenSSL "
+			"DLL or shared object beside it is not on REAPER's search path. With vcpkg, use a static "
+			"triplet: leave VCPKG_TARGET_TRIPLET unset on Windows and x64-windows-static-md is chosen, "
+			"or name one ending in -static-md. See DEPENDENCIES.md."
+		)
+	endif()
+
+	unset(sesh_ai_openssl_shared_evidence)
+
+	# -----------------------------------------------------------------------
+	# The Socket.IO client, built
+	#
+	# Fetched here and nowhere else, so only a configure that creates the shared
+	# library downloads it. Declared, with the reason for four archives, in
+	# "Dependency: Socket.IO client" above.
+	#
+	# What upstream's CMakeLists.txt does, read at the pin, and what is done about it:
+	#
+	#   - It defines `sioclient` always, and `sioclient_tls` only when its own
+	#     find_package(OpenSSL) succeeds. That lookup finds what "Dependency: OpenSSL"
+	#     found. sioclient_tls is the target linked; a missing one is a configuration
+	#     error below rather than a quietly absent transport.
+	#   - It defines SIO_TLS on sioclient_tls PRIVATE, so a consumer never sees it, and
+	#     transport_client.cpp refuses to compile without it. Added here as an
+	#     INTERFACE definition of sioclient_tls, so the define reaches the extension
+	#     because, and only because, the TLS target is what it links. Linking
+	#     `sioclient` instead would fail that #error.
+	#   - It puts lib/websocketpp, lib/asio/asio/include and lib/rapidjson/include on
+	#     the include path, which the archive leaves empty. The three fetched trees
+	#     are added in their place, PRIVATE to sioclient_tls: transport_client.cpp
+	#     includes only sio_client.h, sio_message.h and sio_socket.h, which include
+	#     none of them.
+	#   - It has install rules for its headers, both libraries, and a CMake package.
+	#     The directory is marked EXCLUDE_FROM_ALL, which drops them from
+	#     `cmake --install` (CMake includes no install script of a directory with
+	#     that property) and leaves `sioclient`, which nothing links, unbuilt.
+	#     Without it the release archive would gain include/ and lib/.
+	#   - Its warnings are not this project's to read, so neither
+	#     sesh_ai_compiler_warnings nor sesh_ai_platform_floor is linked to it. Both
+	#     are interface libraries outside its export set, and linking one would also
+	#     fail generation. The Windows floor is set on it directly instead, because
+	#     asio reads _WIN32_WINNT and otherwise picks its own.
+	#   - The macOS floor needs nothing: CMAKE_OSX_DEPLOYMENT_TARGET is in this
+	#     scope, restored after CEF's override above, and a subdirectory inherits it.
+	#
+	# Static, because upstream's BUILD_SHARED_LIBS defaults to OFF and this project
+	# never sets it. A -DBUILD_SHARED_LIBS=ON from the command line would make it a
+	# second shared library to ship, so that is refused below too.
+	# -----------------------------------------------------------------------
+	FetchContent_MakeAvailable(sesh_ai_socket_io_client)
+	FetchContent_MakeAvailable(sesh_ai_websocketpp sesh_ai_asio sesh_ai_rapidjson)
+
+	set_property(DIRECTORY "${sesh_ai_socket_io_client_SOURCE_DIR}" PROPERTY EXCLUDE_FROM_ALL TRUE)
+
+	if(NOT TARGET sioclient_tls)
+		message(FATAL_ERROR
+			"Sesh AI extension: socket.io-client-cpp defined no sioclient_tls target, which it does only "
+			"when it finds OpenSSL. The extension's transport cannot be built without TLS "
+			"(requirement 26.3). See DEPENDENCIES.md."
+		)
+	endif()
+
+	if(NOT EXISTS "${sesh_ai_socket_io_client_SOURCE_DIR}/src/sio_client.h")
+		message(FATAL_ERROR
+			"Sesh AI extension: the fetched socket.io-client-cpp at ${sesh_ai_socket_io_client_SOURCE_DIR} "
+			"has no src/sio_client.h, so the transport cannot compile."
+		)
+	endif()
+
+	# The certificate patch is in the source that will be compiled. The patch step
+	# fails on its own when a hunk does not match, so this catches the one route
+	# around it: FETCHCONTENT_SOURCE_DIR_SESH_AI_SOCKET_IO_CLIENT pointing at a tree
+	# FetchContent did not populate, which skips the patch step entirely.
+	# transport_client.cpp would also fail to compile against it, less legibly.
+	file(STRINGS "${sesh_ai_socket_io_client_SOURCE_DIR}/src/sio_client.h"
+		sesh_ai_socket_io_client_patch_evidence
+		REGEX "load_tls_trust_roots"
+	)
+
+	if(NOT sesh_ai_socket_io_client_patch_evidence)
+		message(FATAL_ERROR
+			"Sesh AI extension: the socket.io-client-cpp at ${sesh_ai_socket_io_client_SOURCE_DIR} "
+			"does not carry cmake/patches/socket-io-client-verify-peer.patch, so it would not verify "
+			"the server's certificate (requirement 26.3). Let FetchContent populate it, or apply the "
+			"patch to the tree you supplied."
+		)
+	endif()
+
+	unset(sesh_ai_socket_io_client_patch_evidence)
+
+	foreach(sesh_ai_socket_io_client_vendored_header
+		"${sesh_ai_websocketpp_SOURCE_DIR}/websocketpp/client.hpp"
+		"${sesh_ai_asio_SOURCE_DIR}/asio/include/asio.hpp"
+		"${sesh_ai_rapidjson_SOURCE_DIR}/include/rapidjson/rapidjson.h"
+	)
+		if(NOT EXISTS "${sesh_ai_socket_io_client_vendored_header}")
+			message(FATAL_ERROR
+				"Sesh AI extension: a library socket.io-client-cpp vendors was fetched without "
+				"${sesh_ai_socket_io_client_vendored_header}."
+			)
+		endif()
+	endforeach()
+
+	unset(sesh_ai_socket_io_client_vendored_header)
+
+	get_target_property(sesh_ai_socket_io_client_type sioclient_tls TYPE)
+
+	if(NOT sesh_ai_socket_io_client_type STREQUAL "STATIC_LIBRARY")
+		message(FATAL_ERROR
+			"Sesh AI extension: sioclient_tls is a ${sesh_ai_socket_io_client_type}, and the extension "
+			"links it statically. Configure without -DBUILD_SHARED_LIBS=ON."
+		)
+	endif()
+
+	unset(sesh_ai_socket_io_client_type)
+
+	# The directory property drops the install rules. The target property is what
+	# keeps `sioclient` out of ALL: a target's EXCLUDE_FROM_ALL is initialised from
+	# its directory when it is created, which was before the line above.
+	set_target_properties(sioclient PROPERTIES EXCLUDE_FROM_ALL TRUE)
+
+	target_include_directories(sioclient_tls SYSTEM PRIVATE
+		"${sesh_ai_websocketpp_SOURCE_DIR}"
+		"${sesh_ai_asio_SOURCE_DIR}/asio/include"
+		"${sesh_ai_rapidjson_SOURCE_DIR}/include"
+	)
+
+	# OpenSSL's headers as -I rather than -isystem, so they are the ones found. CMake
+	# marks an imported target's include directories as system, and AppleClang
+	# searches /usr/local/include before every -isystem directory. On an Intel Mac
+	# that is where Homebrew links its OpenSSL, so the vcpkg OpenSSL the library links
+	# lost to Homebrew's headers: OpenSSL 4.1 on the machine where this was found,
+	# whose opaque ASN1_STRING asio 1.11 cannot compile against. A header from one
+	# OpenSSL and a library from another would be worse than a compile error.
+	set_target_properties(sioclient_tls PROPERTIES NO_SYSTEM_FROM_IMPORTED TRUE)
+
+	target_compile_definitions(sioclient_tls INTERFACE SIO_TLS)
+
+	if(SESH_AI_PLATFORM_WINDOWS)
+		target_compile_definitions(sioclient_tls PRIVATE _WIN32_WINNT=${SESH_AI_WINDOWS_NT_FLOOR})
+	endif()
+
+	message(STATUS
+		"Sesh AI extension: socket.io-client-cpp built as sioclient_tls (SIO_TLS, static) against "
+		"OpenSSL ${OPENSSL_VERSION}"
+	)
+
 	add_library(sesh_ai_extension SHARED ${SESH_AI_SOURCES})
 
 	# C++20 for the same reason the wrapper needs it: CEF 154's headers use concepts.
@@ -1572,7 +1891,44 @@ else()
 		sesh_ai_platform_floor
 		nlohmann_json::nlohmann_json
 		nlohmann_json_schema_validator::validator
+		sioclient_tls
+		OpenSSL::SSL
+		OpenSSL::Crypto
 	)
+
+	# OpenSSL and the Socket.IO client are linked in, not offered to REAPER's process.
+	#
+	# A static archive's symbols keep default visibility in the library they are
+	# linked into, so without this the .so exports some six hundred SSL_ and OPENSSL_
+	# functions. On Linux that is a hazard, not clutter: ELF resolves a shared
+	# object's calls to its own default-visibility functions through the global
+	# scope, so if REAPER or another extension has loaded a system libssl first, the
+	# extension's OpenSSL calls can bind to that one, a different version. The macOS
+	# two-level namespace binds them inside the image already, and a Windows DLL
+	# exports nothing it does not declare, so only the GNU linker needs telling.
+	if(SESH_AI_PLATFORM_LINUX)
+		target_link_options(sesh_ai_extension PRIVATE
+			"LINKER:--exclude-libs,libssl.a:libcrypto.a:libsioclient_tls.a"
+		)
+	endif()
+
+	# The trust roots the certificate patch asks for (decision D7), from the
+	# operating system: the system keychain's anchors on macOS, the ROOT store on
+	# Windows, OpenSSL's default verify paths on Linux. No CA bundle ships.
+	#
+	# platform_trust_roots.cpp is the one extension source that includes OpenSSL, and
+	# it gets OpenSSL's headers as -I for the reason sioclient_tls does above: as the
+	# imported target's -isystem they lose to an OpenSSL in /usr/local/include on an
+	# Intel Mac, and the headers must be the ones of the library linked.
+	set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/src/transport/platform_trust_roots.cpp"
+		PROPERTIES INCLUDE_DIRECTORIES "$<TARGET_PROPERTY:OpenSSL::SSL,INTERFACE_INCLUDE_DIRECTORIES>"
+	)
+
+	if(SESH_AI_PLATFORM_MACOS)
+		target_link_libraries(sesh_ai_extension PRIVATE "-framework Security" "-framework CoreFoundation")
+	elseif(SESH_AI_PLATFORM_WINDOWS)
+		target_link_libraries(sesh_ai_extension PRIVATE crypt32)
+	endif()
 
 	# The panel's dialog resource — see "The panel's dialog resource, and SWELL" above.
 	# The .rc on Windows; the generated dialog and WDL's module stub elsewhere.
@@ -2469,11 +2825,14 @@ if(TARGET sesh_ai_extension)
 	# -----------------------------------------------------------------------
 	# The notices of the libraries linked into the binaries
 	#
-	# The two vcpkg ports compiled into the extension are MIT licensed, and MIT asks for
-	# its notice in every copy, which a static link is. The notice is the `copyright`
-	# file vcpkg installs for each port, taken from there rather than restated here so it
-	# is always the text of the version linked. DEPENDENCIES.md lists what else is linked
-	# and why it needs no notice of its own.
+	# Three vcpkg ports are compiled into the extension. nlohmann/json and
+	# json-schema-validator are MIT licensed, and MIT asks for its notice in every copy,
+	# which a static link is. OpenSSL 3 is Apache-2.0, which asks for the licence with
+	# every redistribution, object form included, and OpenSSL ships no NOTICE file to
+	# reproduce beside it. The notice is the `copyright` file vcpkg installs for each
+	# port, taken from there rather than restated here so it is always the text of the
+	# version linked. DEPENDENCIES.md lists what else is linked and why it needs no
+	# notice of its own.
 	#
 	# Without vcpkg the libraries come from the system and there is no such file, so
 	# the install stops rather than shipping the binary without their notices. Checked
@@ -2482,7 +2841,7 @@ if(TARGET sesh_ai_extension)
 	set(SESH_AI_LINKED_LIBRARY_NOTICE_FILES "")
 	set(sesh_ai_missing_linked_library_notice_files "")
 
-	foreach(sesh_ai_linked_vcpkg_port IN ITEMS nlohmann-json json-schema-validator)
+	foreach(sesh_ai_linked_vcpkg_port IN ITEMS nlohmann-json json-schema-validator openssl)
 		set(sesh_ai_linked_library_notice_file
 			"${VCPKG_INSTALLED_DIR}/${VCPKG_TARGET_TRIPLET}/share/${sesh_ai_linked_vcpkg_port}/copyright"
 		)
@@ -2636,6 +2995,12 @@ if(TARGET sesh_ai_extension)
 	#   sesh_ai_licenses/cef/CREDITS.html                 Chromium and its third parties
 	#   sesh_ai_licenses/nlohmann-json/copyright          MIT, statically linked
 	#   sesh_ai_licenses/json-schema-validator/copyright  MIT, statically linked
+	#   sesh_ai_licenses/openssl/copyright                Apache-2.0, statically linked
+	#   sesh_ai_licenses/socket.io-client-cpp/LICENSE     MIT, statically linked
+	#   sesh_ai_licenses/websocketpp/COPYING              BSD-3, compiled in through
+	#                                                     socket.io-client-cpp
+	#   sesh_ai_licenses/asio/LICENSE_1_0.txt, COPYING    BSL-1.0, likewise
+	#   sesh_ai_licenses/rapidjson/license.txt            MIT, likewise
 	#   sesh_ai_licenses/ui/third-party-licenses.md       the npm packages compiled into
 	#                                                     the chat panel's bundle
 	# -----------------------------------------------------------------------
@@ -2668,6 +3033,35 @@ if(TARGET sesh_ai_extension)
 	unset(sesh_ai_linked_library_notice_file)
 	unset(sesh_ai_linked_library_notice_directory)
 	unset(sesh_ai_linked_vcpkg_port)
+
+	# The Socket.IO client and the three libraries it vendors, compiled into the
+	# extension through sioclient_tls. Read from the fetched archives, so each is the
+	# text at the commit linked. Each keeps the file name its repository gives it.
+	#
+	#   socket.io-client-cpp/LICENSE   MIT
+	#   websocketpp/COPYING            BSD-3, plus the notices of the base64, SHA-1,
+	#                                  MD5 and UTF-8 validation code websocketpp carries
+	#   asio/LICENSE_1_0.txt           Boost Software License 1.0. It asks for no
+	#   asio/COPYING                   notice in object code, and ships anyway so the
+	#                                  table of what is linked has no gaps
+	#   rapidjson/license.txt          MIT
+	install(FILES "${sesh_ai_socket_io_client_SOURCE_DIR}/LICENSE"
+		DESTINATION "${SESH_AI_LICENSE_DIRECTORY_NAME}/socket.io-client-cpp"
+	)
+
+	install(FILES "${sesh_ai_websocketpp_SOURCE_DIR}/COPYING"
+		DESTINATION "${SESH_AI_LICENSE_DIRECTORY_NAME}/websocketpp"
+	)
+
+	install(FILES
+		"${sesh_ai_asio_SOURCE_DIR}/asio/LICENSE_1_0.txt"
+		"${sesh_ai_asio_SOURCE_DIR}/asio/COPYING"
+		DESTINATION "${SESH_AI_LICENSE_DIRECTORY_NAME}/asio"
+	)
+
+	install(FILES "${sesh_ai_rapidjson_SOURCE_DIR}/license.txt"
+		DESTINATION "${SESH_AI_LICENSE_DIRECTORY_NAME}/rapidjson"
+	)
 endif()
 
 # ---------------------------------------------------------------------------

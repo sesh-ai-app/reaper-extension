@@ -7,21 +7,19 @@
 // of the library's callbacks into the four events `TransportClient` understands.
 //
 // ---------------------------------------------------------------------------
-// It compiles only once the dependency is populated
+// It is compiled into the shared library only, and always in full
 //
-// The Socket.IO client is declared in CMakeLists.txt as a FetchContent pinned to
-// commit 3b7be7e4173b5bdeed393966e3274f65d513a280, and deliberately *not* populated:
-// `FetchContent_MakeAvailable` has not been called, so nothing is downloaded and
-// `sio_client.h` is not on any include path. A contributor with no vcpkg can still
-// configure, build, and run the whole Catch2 suite, which is the property the top-level
-// CMakeLists.txt goes to some trouble to preserve.
+// CMakeLists.txt fetches the Socket.IO client at commit
+// 3b7be7e4173b5bdeed393966e3274f65d513a280 in the configure that creates the shared
+// library, and in no other. The Catch2 suite does not compile this file, so a
+// contributor with no vcpkg and no OpenSSL still configures, builds, and runs it.
 //
-// So the body of this file is behind `__has_include(<sio_client.h>)`. Without the
-// dependency it is an empty translation unit rather than a build failure, and the
-// moment the dependency is populated it becomes the real thing with no edit here. The
-// alternative — populating the dependency as part of this component — would put a
-// source clone and a TLS-stack build in front of every configure, including the ones
-// that only want to run the suite.
+// The includes below are unconditional. This file used to sit behind
+// `__has_include(<sio_client.h>)` and compiled to an empty object while the dependency
+// was unpopulated, which meant the transport could vanish from the extension with
+// nothing failing. Now a library build that cannot find `sio_client.h` is a compile
+// error here, and CMakeLists.txt stops configuration before that when the fetch did not
+// produce the header or the TLS target.
 //
 // ---------------------------------------------------------------------------
 // The pin is an untagged `master` commit, and the handshake `auth` is why
@@ -65,6 +63,27 @@
 // extension; it produces no extension.
 //
 // ---------------------------------------------------------------------------
+// The server's certificate is verified, by a patch to the library
+//
+// At the pin the library's TLS setup sets no verify mode and loads no trust roots, so
+// OpenSSL would complete the handshake with any certificate and the `auth` carrying
+// the access token would go to whoever answered (DEPENDENCIES.md, "What the pinned
+// commit does with TLS and threads"). CMakeLists.txt applies
+// cmake/patches/socket-io-client-verify-peer.patch when it fetches the library. The
+// patch sets `verify_peer`, checks the host name with
+// `asio::ssl::rfc2818_verification`, and adds two `sio::client_options` hooks, which
+// the constructor below fills: the operating system's trust roots
+// (transport/platform_trust_roots.h) and a report of a refusal. SNI needs nothing:
+// websocketpp already sends the URL's host.
+//
+// A refused certificate fails the TLS handshake, so the WebSocket never opens and the
+// Socket.IO CONNECT packet that carries the `auth` is never written. The library then
+// calls the fail listener with no error packet before it, so the TransportClient sees
+// an empty code, `network_or_timeout`, and backs off. The `sio::client_options`
+// fields do not exist in an unpatched library, so this file does not compile against
+// one.
+//
+// ---------------------------------------------------------------------------
 // The library's own reconnection is switched off
 //
 // `set_reconnect_attempts(0)`. The library reconnects by replaying the URL and query
@@ -92,8 +111,7 @@
 // code.
 
 #include <transport/transport_client.h>
-
-#if __has_include(<sio_client.h>)
+#include <transport/platform_trust_roots.h>
 
 #ifndef SIO_TLS
 #error "The Sesh AI extension requires socket.io-client-cpp built with SIO_TLS. Without it the client rewrites every URL to ws:// and requirement 26.3 (TLS on every outbound connection) cannot hold. See DEPENDENCIES.md."
@@ -169,9 +187,31 @@ namespace sesh_ai::transport {
 
 	}
 
-	SocketIoConnection::SocketIoConnection()
-		: client_{new sio::client{}}
+	SocketIoConnection::SocketIoConnection(certificate_refusal_reporter report_certificate_refusal)
+		: report_certificate_refusal_{std::move(report_certificate_refusal)}
 	{
+		// The two hooks the certificate patch adds (decision D7). The patch sets
+		// verify_peer and the host name check itself, whatever is supplied here; these
+		// supply the trust roots and hear about a refusal.
+		sio::client_options options;
+
+		options.load_tls_trust_roots = &add_platform_trust_roots;
+
+		// The patch catches anything thrown from here, because the call arrives
+		// through OpenSSL's C callback. Catching here as well keeps that a backstop.
+		options.tls_certificate_refused = [this](const std::string& host, const std::string& reason) {
+			if (!report_certificate_refusal_) {
+				return;
+			}
+
+			try {
+				report_certificate_refusal_(describe_certificate_refusal(host, reason));
+			} catch (...) {
+			}
+		};
+
+		client_ = new sio::client{options};
+
 		// See the header comment. Reconnection belongs to TransportClient because only
 		// TransportClient builds a fresh token for it.
 		client_->set_reconnect_attempts(0);
@@ -293,5 +333,3 @@ namespace sesh_ai::transport {
 	}
 
 }
-
-#endif

@@ -61,6 +61,7 @@ using sesh_ai::transport::classify_handshake_rejection;
 using sesh_ai::transport::connection_state;
 using sesh_ai::transport::connection_status;
 using sesh_ai::transport::decide_after_handshake_rejection;
+using sesh_ai::transport::describe_certificate_refusal;
 using sesh_ai::transport::extension_client_type;
 using sesh_ai::transport::handshake_attempt;
 using sesh_ai::transport::handshake_auth_client_type_field;
@@ -878,6 +879,40 @@ TEST_CASE("a socket that will not open is treated as a failure to back off from"
 	CHECK(harness.client.status().reconnection_delay == initial_reconnection_delay);
 	CHECK(harness.client.connection_count() == 0);
 	CHECK(harness.client.project_context_snapshot_request_count() == 0);
+}
+
+// ---------------------------------------------------------------------------
+// Requirement 26.3, decision D7 — a refused certificate
+// ---------------------------------------------------------------------------
+
+TEST_CASE("a refused certificate is one line naming the host and the reason", "[transport][transport_client]")
+{
+	const std::string line = describe_certificate_refusal(
+		"wrong.host.badssl.com",
+		"certificate does not match the host name"
+	);
+
+	CHECK(line
+		== "Refused the TLS certificate presented by wrong.host.badssl.com: certificate does not "
+		"match the host name. The connection was closed before the Sesh AI handshake was sent.");
+	CHECK(line.find('\n') == std::string::npos);
+}
+
+TEST_CASE("a refused certificate reaches the client as a network failure and backs off", "[transport][transport_client]")
+{
+	ClientHarness harness;
+
+	REQUIRE(harness.client.connect());
+
+	// The library reports a failed TLS handshake through its fail listener with no
+	// error packet before it, so the rejection code is empty.
+	harness.client.on_handshake_rejected("");
+
+	CHECK(classify_handshake_rejection("") == handshake_rejection::network_or_timeout);
+	CHECK(harness.client.state() == connection_state::reconnecting);
+	CHECK(harness.client.status().required_producer_action == producer_action::none);
+	CHECK(harness.client.status().reconnection_delay == initial_reconnection_delay);
+	CHECK(harness.client.connection_count() == 0);
 }
 
 // ---------------------------------------------------------------------------
