@@ -358,6 +358,35 @@ if(WIN32)
 	)
 endif()
 
+# ---------------------------------------------------------------------------
+# Object file format
+#
+# A third sibling, linked by the same two targets, because it is the same kind of
+# choice: ours, and not something the third-party code the build compiles should
+# inherit.
+#
+# MSVC's default COFF object holds at most 65,279 sections, and a translation unit
+# that instantiates many templates crosses that. tests/entry/extension_composition_test.cpp
+# does in a Debug build — `C1128: number of sections exceeded object file format
+# limit` — because src/entry/extension_composition.h includes and registers every
+# tool family, and an unoptimised build keeps a COMDAT section per function it emits.
+# Release is under the limit today, which is a margin rather than a guarantee: the
+# next tool family could take a Release build over it too.
+#
+# `/bigobj` raises the limit to about four billion. It changes the object file's
+# header format and nothing about generated code, and every MSVC linker since
+# Visual Studio 2005 reads it, so it is set for every configuration rather than for
+# Debug only. MSVC only: GCC and Clang have no such limit on ELF or Mach-O, and the
+# MinGW spelling (`-Wa,-mbig-obj`) is for a toolchain this project does not build
+# with.
+# ---------------------------------------------------------------------------
+
+add_library(sesh_ai_object_format INTERFACE)
+
+if(MSVC)
+	target_compile_options(sesh_ai_object_format INTERFACE $<$<COMPILE_LANGUAGE:C,CXX>:/bigobj>)
+endif()
+
 # REAPER loads the extension as a shared library, so everything linked into it
 # must be position-independent.
 set(CMAKE_POSITION_INDEPENDENT_CODE ON)
@@ -1889,6 +1918,7 @@ else()
 	target_link_libraries(sesh_ai_extension PRIVATE
 		sesh_ai_compiler_warnings
 		sesh_ai_platform_floor
+		sesh_ai_object_format
 		nlohmann_json::nlohmann_json
 		nlohmann_json_schema_validator::validator
 		sioclient_tls

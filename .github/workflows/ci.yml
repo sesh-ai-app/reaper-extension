@@ -364,31 +364,208 @@ jobs:
 
       # TEMPORARY DIAGNOSTIC — remove before merging PR #16 (task 36).
       #
-      # 12 FX and item tests fail on windows-2025 and nowhere else. The test sources
-      # are byte-identical to `main`, which passed on 7 November, and two Windows
-      # inputs have changed since: the compiler (MSVC 14.51.36231 then, 14.52.37025
-      # now) and the vcpkg triplet (`x64-windows` then, `x64-windows-static-md`
-      # now). This step and the Debug step after the suite separate the two.
+      # 12 FX and item tests fail on windows-2025 and nowhere else. The code under
+      # test is byte-identical to `main`, which passed with MSVC 14.51.36231; the
+      # failing runs use 14.52.37025 (cl 19.52.37032). Run 51402287520 ruled out the
+      # vcpkg triplet: the tests fail the same way on `x64-windows`.
       #
-      # This one keeps the new compiler and puts back the old triplet. It runs before
-      # "Configure CMake" because that configure clones the REAPER SDK into
-      # third_party/, and with no SDK this configure creates only the test target:
-      # no CEF, no Socket.IO client, and no static-OpenSSL check to refuse the
-      # `x64-windows` OpenSSL DLL. If the FX and item tests pass here, the triplet is
-      # what triggers the failure. If they fail here too, the triplet is cleared.
-      - name: "Diagnostic (temporary): FX and item tests on x64-windows"
+      # The three diagnostic steps below build only the test target, and share two
+      # choices that make them comparable with each other:
+      #
+      # - They run before "Configure CMake", because that configure clones the REAPER
+      #   SDK into third_party/. With no SDK, configuration creates the test target
+      #   and nothing else: no CEF download, no Socket.IO client, no OpenSSL.
+      # - They configure with VCPKG_ROOT unset, so Catch2 is fetched and compiled by
+      #   the same compiler as the tests. Linking a test binary built by an older
+      #   toolset against vcpkg libraries the newest toolset built is unsupported by
+      #   MSVC, and would make a pass or a crash there mean nothing. The FX and item
+      #   tests use no other vcpkg library.
+      #
+      # This step lists every MSVC toolset on the image, then builds the suite twice:
+      # once with the default toolset as a control, and once with the newest toolset
+      # older than 14.52 if there is one. 14.51 itself is not expected — the image
+      # readme lists only the VS 2022 toolset (14.44) side by side — but any older
+      # toolset answers the same question.
+      #
+      # Reading it: the summary at the end prints one RESULT line per build.
+      #   control fails, older passes  -> the failure needs MSVC 14.52's compiler or
+      #                                   STL. The clang-cl step separates those two.
+      #   control fails, older fails   -> not a 14.52 regression; look at our code
+      #                                   (the ASan step is the next thing to read).
+      #   control passes               -> fetching Catch2 rather than using vcpkg's
+      #                                   changed the outcome, which is its own lead.
+      # The step's own status follows the older toolset's build, and is "skipped"
+      # in the summary when no older toolset is installed.
+      - name: "Diagnostic (temporary): FX and item tests on an older MSVC toolset"
         if: runner.os == 'Windows'
         continue-on-error: true
+        timeout-minutes: 25
+        shell: bash
+        run: |
+          set -o errexit
+          set -o nounset
+          shopt -s nullglob
+
+          test_filter="[fx_tools],[item_tools]"
+
+          echo "::group::Installed Visual Studio instances"
+          "C:/Program Files (x86)/Microsoft Visual Studio/Installer/vswhere.exe" -all -products '*' \
+            -property installationPath || true
+          echo "::endgroup::"
+
+          echo "::group::Installed MSVC toolsets"
+          older_toolset_version=""
+          older_toolset_instance=""
+
+          for instance in \
+            "C:/Program Files/Microsoft Visual Studio/18/Enterprise" \
+            "C:/Program Files/Microsoft Visual Studio/2022/Enterprise"; do
+            if [ ! -d "${instance}/VC/Tools/MSVC" ]; then
+              echo "absent: ${instance}/VC/Tools/MSVC"
+              continue
+            fi
+
+            for toolset_directory in "${instance}/VC/Tools/MSVC"/*/; do
+              toolset_version="$(basename "${toolset_directory}")"
+              properties_file="${instance}/VC/Auxiliary/Build/${toolset_version}/Microsoft.VCToolsVersion.${toolset_version}.props"
+
+              if [ -f "${properties_file}" ]; then
+                echo "installed: ${toolset_version} in ${instance} (selectable)"
+              else
+                echo "installed: ${toolset_version} in ${instance} (no ${properties_file}, not selectable)"
+                continue
+              fi
+
+              toolset_minor="$(echo "${toolset_version}" | cut -d. -f2)"
+
+              if [ "${toolset_minor}" -ge 52 ]; then
+                continue
+              fi
+
+              newest="$(printf '%s\n%s\n' "${older_toolset_version:-0}" "${toolset_version}" | sort -V | tail -n 1)"
+
+              if [ "${newest}" = "${toolset_version}" ]; then
+                older_toolset_version="${toolset_version}"
+                older_toolset_instance="${instance}"
+              fi
+            done
+          done
+          echo "::endgroup::"
+
+          # Explicit returns, because errexit does not apply inside a function called
+          # on the left of `||`, and a failed configure must not go on to run a stale
+          # or missing binary.
+          build_and_run() {
+            local build_directory="$1"
+            shift
+
+            env -u VCPKG_ROOT cmake -S . -B "${build_directory}" -DCMAKE_BUILD_TYPE=Release "$@" || return $?
+            grep -E '^CMAKE_CXX_COMPILER:|^CMAKE_VS_PLATFORM_TOOLSET' "${build_directory}/CMakeCache.txt" || true
+            cmake --build "${build_directory}" --config Release --target sesh_ai_tests --parallel 4 || return $?
+            "./${build_directory}/bin/Release/sesh_ai_tests.exe" "${test_filter}" || return $?
+          }
+
+          echo "::group::Control: default toolset, Catch2 from source"
+          control_status=0
+          build_and_run build-diagnostic-default-toolset || control_status=$?
+          echo "::endgroup::"
+
+          older_status=skipped
+
+          if [ -n "${older_toolset_version}" ]; then
+            toolset_minor="$(echo "${older_toolset_version}" | cut -d. -f2)"
+
+            # 14.50 and later are VS 2026's v145; 14.4x is VS 2022's v143.
+            if [ "${toolset_minor}" -ge 50 ]; then
+              platform_toolset=v145
+            else
+              platform_toolset=v143
+            fi
+
+            generator_arguments=()
+
+            if [ "${older_toolset_instance}" = "C:/Program Files/Microsoft Visual Studio/2022/Enterprise" ]; then
+              generator_arguments=(-G "Visual Studio 17 2022" -A x64)
+            fi
+
+            echo "::group::Older toolset: ${platform_toolset}, version ${older_toolset_version}"
+            older_status=0
+            build_and_run build-diagnostic-older-toolset \
+              ${generator_arguments[@]+"${generator_arguments[@]}"} \
+              -T "${platform_toolset},version=${older_toolset_version}" || older_status=$?
+            echo "::endgroup::"
+          else
+            echo "No MSVC toolset older than 14.52 is installed; the older-toolset build is skipped."
+          fi
+
+          echo "RESULT default toolset (control), Catch2 from source: exit ${control_status}"
+          echo "RESULT older toolset ${older_toolset_version:-none}: ${older_status}"
+
+          if [ "${older_status}" != skipped ] && [ "${older_status}" != 0 ]; then
+            exit 1
+          fi
+
+      # TEMPORARY DIAGNOSTIC — remove before merging PR #16 (task 36).
+      #
+      # The same suite compiled by clang-cl (VS's bundled LLVM, the ClangCL platform
+      # toolset) against the same MSVC 14.52 STL headers and CRT. Only the compiler
+      # changes, so if the older-toolset step implicates 14.52, this says which half:
+      #   passes here -> MSVC 14.52's code generator (the STL headers are the same).
+      #   fails here  -> the 14.52 STL, or our code under that STL.
+      - name: "Diagnostic (temporary): FX and item tests under clang-cl"
+        if: runner.os == 'Windows'
+        continue-on-error: true
+        timeout-minutes: 20
         shell: bash
         run: |
           set -o errexit
           set -o nounset
 
-          cmake -S . -B build-diagnostic-dynamic-triplet \
+          env -u VCPKG_ROOT cmake -S . -B build-diagnostic-clang-cl -DCMAKE_BUILD_TYPE=Release -T ClangCL
+          grep -E '^CMAKE_CXX_COMPILER:|^CMAKE_CXX_COMPILER_VERSION' build-diagnostic-clang-cl/CMakeCache.txt || true
+          cmake --build build-diagnostic-clang-cl --config Release --target sesh_ai_tests --parallel 4
+          ./build-diagnostic-clang-cl/bin/Release/sesh_ai_tests.exe "[fx_tools],[item_tools]"
+
+      # TEMPORARY DIAGNOSTIC — remove before merging PR #16 (task 36).
+      #
+      # MSVC 14.52 itself, optimised as in the failing build, with AddressSanitizer
+      # and the STL's container annotations it switches on. Clang's sanitizers are
+      # clean on macOS, but they check the code Clang generated; this checks the code
+      # 14.52 generates. Everything, Catch2 included, is compiled with the same flags,
+      # because the STL refuses to link annotated and unannotated objects together.
+      #
+      # Options are spelled with `-`, which cl accepts, rather than `/`: Git Bash
+      # rewrites a leading `/` into a Windows path (see "Configure CMake").
+      #
+      # Reading it: an ASan report ("ERROR: AddressSanitizer: ...") names the first
+      # bad access and the stack that made it. Look at whether the top frames are in
+      # our headers or in the STL, and at what allocated or freed the memory. No
+      # report and the tests pass means instrumentation moved the problem, which
+      # points back at codegen. No report and the tests still fail means the bad
+      # value is produced without an out-of-bounds or freed access — again codegen.
+      - name: "Diagnostic (temporary): FX and item tests under MSVC AddressSanitizer"
+        if: runner.os == 'Windows'
+        continue-on-error: true
+        timeout-minutes: 20
+        shell: bash
+        run: |
+          set -o errexit
+          set -o nounset
+
+          env -u VCPKG_ROOT cmake -S . -B build-diagnostic-msvc-asan \
             -DCMAKE_BUILD_TYPE=Release \
-            -DVCPKG_TARGET_TRIPLET=x64-windows
-          cmake --build build-diagnostic-dynamic-triplet --config Release --target sesh_ai_tests --parallel 4
-          ./build-diagnostic-dynamic-triplet/bin/Release/sesh_ai_tests.exe "[fx_tools],[item_tools]"
+            "-DCMAKE_CXX_FLAGS_RELEASE=-O2 -Ob2 -DNDEBUG -Zi -fsanitize=address" \
+            "-DCMAKE_C_FLAGS_RELEASE=-O2 -Ob2 -DNDEBUG -Zi -fsanitize=address" \
+            "-DCMAKE_EXE_LINKER_FLAGS_RELEASE=-DEBUG -INCREMENTAL:NO"
+          cmake --build build-diagnostic-msvc-asan --config Release --target sesh_ai_tests --parallel 4
+
+          # The ASan runtime DLL sits beside cl.exe, which is not on PATH outside a
+          # developer prompt.
+          compiler_path="$(grep '^CMAKE_CXX_COMPILER:' build-diagnostic-msvc-asan/CMakeCache.txt | cut -d= -f2-)"
+          echo "compiler: ${compiler_path}"
+          export PATH="$(cygpath -u "$(dirname "${compiler_path}")"):${PATH}"
+
+          ./build-diagnostic-msvc-asan/bin/Release/sesh_ai_tests.exe "[fx_tools],[item_tools]"
 
       # Step 2. The two REQUIRE options are the point of this line: everything
       # configuration is willing to skip on a developer machine is a failure here,
@@ -459,15 +636,24 @@ jobs:
 
       # TEMPORARY DIAGNOSTIC — remove before merging PR #16 (task 36).
       #
-      # The other half of the step before "Configure CMake": the same tree, the same
-      # compiler, and the same `x64-windows-static-md` libraries, built Debug (no
-      # optimisation, and the debug CRT's checked iterators). If the FX and item
-      # tests pass here and fail in Release, the failure depends on the optimiser
-      # rather than on the source. `!cancelled()` so it still runs after the suite
-      # above fails, which is the case it exists for.
+      # The same tree, the same 14.52 compiler, and the same `x64-windows-static-md`
+      # libraries as the failing suite, built Debug: no optimisation, and the debug
+      # CRT's checked iterators and heap checks. Run 51402287520 never reached the
+      # tests because this build hit C1128 (too many sections) on
+      # tests/entry/extension_composition_test.cpp; `/bigobj` is now set for MSVC in
+      # CMakeLists.txt (`sesh_ai_object_format`), so it should compile.
+      #
+      # Reading it: pass here and fail in Release means the failure needs the
+      # optimiser. A debug-CRT assertion or heap-corruption report names a real bad
+      # access in our code or the STL. The same garbage strings with no assertion
+      # means the bad value does not depend on optimisation.
+      #
+      # `!cancelled()` so it still runs after the suite above fails, which is the
+      # case it exists for.
       - name: "Diagnostic (temporary): FX and item tests in a Debug build"
         if: ${{ !cancelled() && runner.os == 'Windows' }}
         continue-on-error: true
+        timeout-minutes: 25
         shell: bash
         run: |
           set -o errexit
