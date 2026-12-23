@@ -1,0 +1,150 @@
+Verify the server's certificate in socket.io-client-cpp's TLS setup.
+
+Applied to socket.io-client-cpp at commit 3b7be7e4173b5bdeed393966e3274f65d513a280,
+the pin in CMakeLists.txt, by cmake/ApplySourcePatch.cmake when the archive is
+fetched. Decision D7 in the design; DEPENDENCIES.md, "The certificate patch".
+
+At the pin, client_impl::on_tls_init sets four context options and nothing
+else, so OpenSSL keeps SSL_VERIFY_NONE and an empty trust store and the
+handshake completes whatever certificate the server presents. This patch:
+
+  - sets verify_peer on the context;
+  - checks the host name against the certificate with
+    asio::ssl::rfc2818_verification (this asio has no host_name_verification);
+  - calls a trust-root hook the extension supplies through client_options, and
+    a refusal hook that receives the host and OpenSSL's reason.
+
+It does not set SNI, because websocketpp's TLS socket already does, and it adds
+no way to post work onto the io thread, because client_options::io_context
+already is one.
+
+Re-check this patch whenever the pin moves. A hunk whose text is not found
+exactly once in the fetched file fails the configure step.
+
+--- a/src/internal/sio_client_impl.cpp
++++ b/src/internal/sio_client_impl.cpp
+@@ -41,6 +41,8 @@
+         m_reconn_attempts(0xFFFFFFFF),
+         m_reconn_made(0)
+     {
++        m_load_tls_trust_roots = options.load_tls_trust_roots;
++        m_tls_certificate_refused = options.tls_certificate_refused;
+         using websocketpp::log::alevel;
+ #ifndef DEBUG
+         m_client.clear_access_channels(alevel::all);
+@@ -247,6 +249,7 @@
+             ss<<"ws://";
+ #endif
+             const std::string host(uo.get_host());
++            m_tls_host = host;
+             // As per RFC2732, literal IPv6 address should be enclosed in "[" and "]".
+             if(host.find(':')!=std::string::npos){
+                 ss<<"["<<uo.get_host()<<"]";
+@@ -638,6 +641,53 @@
+             cerr<<"Init tls failed,reason:"<< ec.message()<<endl;
+         }
+         
++        // Sesh AI patch: verify the server. Fail closed: a context whose
++        // trust-root hook is missing, throws, or adds nothing still verifies,
++        // and so refuses every certificate.
++        if(m_load_tls_trust_roots)
++        {
++            try
++            {
++                m_load_tls_trust_roots(ctx->native_handle());
++            }
++            catch(...)
++            {
++            }
++        }
++        ctx->set_verify_mode(asio::ssl::verify_peer, ec);
++        if(ec)
++        {
++            // asio does not fail these two calls, but if it ever does, no
++            // context means no connection rather than an unverified one.
++            return context_ptr();
++        }
++        const std::string host = m_tls_host;
++        const std::function<void(std::string const&, std::string const&)> refused = m_tls_certificate_refused;
++        ctx->set_verify_callback([host, refused](bool preverified, asio::ssl::verify_context& verify_context)
++        {
++            try
++            {
++                if(asio::ssl::rfc2818_verification(host)(preverified, verify_context))
++                {
++                    return true;
++                }
++                if(refused)
++                {
++                    const int error = X509_STORE_CTX_get_error(verify_context.native_handle());
++                    refused(host, error != X509_V_OK
++                        ? std::string(X509_verify_cert_error_string(error))
++                        : std::string("certificate does not match the host name"));
++                }
++            }
++            catch(...)
++            {
++            }
++            return false;
++        }, ec);
++        if(ec)
++        {
++            return context_ptr();
++        }
+         return ctx;
+     }
+ #endif
+--- a/src/internal/sio_client_impl.h
++++ b/src/internal/sio_client_impl.h
+@@ -32,6 +32,7 @@
+ 
+ #if SIO_TLS
+ #include <asio/ssl/context.hpp>
++#include <asio/ssl/rfc2818_verification.hpp>
+ #endif
+ 
+ #include <asio/steady_timer.hpp>
+@@ -208,6 +209,12 @@
+         std::string m_proxy_base_url;
+         std::string m_proxy_basic_username;
+         std::string m_proxy_basic_password;
++
++        // Sesh AI patch: the host the TLS certificate is checked against, set
++        // on the io thread by connect_impl before the connection is created.
++        std::string m_tls_host;
++        std::function<void(ssl_ctx_st*)> m_load_tls_trust_roots;
++        std::function<void(std::string const&, std::string const&)> m_tls_certificate_refused;
+ 
+         unsigned int m_ping_interval;
+         unsigned int m_ping_timeout;
+--- a/src/sio_client.h
++++ b/src/sio_client.h
+@@ -15,12 +15,28 @@
+     class io_context;
+ }
+ 
++// OpenSSL's SSL_CTX, named without including OpenSSL here.
++struct ssl_ctx_st;
++
+ namespace sio
+ {
+     class client_impl;
+ 
+     struct client_options {
+         asio::io_context* io_context = nullptr;
++
++        // Sesh AI patch (cmake/patches/socket-io-client-verify-peer.patch).
++        // With SIO_TLS, every connection verifies the server's certificate
++        // chain (verify_peer) and its host name (RFC 2818). The library loads
++        // no trust roots of its own: this hook is called with each new TLS
++        // context and adds them. Without it, or if it adds none, every
++        // certificate is refused.
++        std::function<void(ssl_ctx_st* tls_context)> load_tls_trust_roots;
++
++        // Called on the io thread, once per refused connection, before any
++        // Socket.IO data is sent. `reason` is OpenSSL's text for the failure,
++        // or a fixed text for a host name mismatch.
++        std::function<void(std::string const& host, std::string const& reason)> tls_certificate_refused;
+     };
+     
+     class client {

@@ -187,6 +187,7 @@
 #include <variant>
 #include <vector>
 
+#include <compiler_workarounds.h>
 #include <daw/tool_executor.h>
 #include <daw/unit_conversion.h>
 
@@ -761,7 +762,13 @@ namespace sesh_ai::daw::tools
 		// A `maxLength` with no `minLength`: empty stays empty rather than gaining a
 		// substitute. An unnamed take has no name, and inventing one would have the agent
 		// telling the producer what their item is called.
-		inline std::string bounded_item_string(std::string_view value, std::size_t maximum_length)
+		//
+		// Kept out of MSVC 14.52's optimizer, which miscompiles this shape of helper once
+		// it is inlined into an initialiser — see `compiler_workarounds.h`.
+		SESH_AI_MSVC_OPTIMIZATION_OFF
+		SESH_AI_MSVC_NOINLINE inline std::string bounded_item_string(
+			std::string_view value,
+			std::size_t maximum_length)
 		{
 			std::string bounded{value};
 
@@ -772,6 +779,7 @@ namespace sesh_ai::daw::tools
 
 			return bounded;
 		}
+		SESH_AI_MSVC_OPTIMIZATION_ON
 
 		// Seconds, for a message a producer reads. Three decimals: enough to name a
 		// position they can find, short enough not to read like a machine dump.

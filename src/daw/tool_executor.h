@@ -245,6 +245,7 @@
 #include <variant>
 #include <vector>
 
+#include <compiler_workarounds.h>
 #include <daw/cycle_detector.h>
 #include <daw/object_resolver.h>
 #include <daw/render_coordinator.h>
@@ -362,7 +363,11 @@ namespace sesh_ai::daw
 	namespace detail
 	{
 		// Clamps to a schema maximum and substitutes for an empty value, in one place.
-		inline std::string within_schema_bounds(
+		//
+		// Kept out of MSVC 14.52's optimizer, which miscompiles it once inlined into the
+		// initialisers below — see `compiler_workarounds.h`.
+		SESH_AI_MSVC_OPTIMIZATION_OFF
+		SESH_AI_MSVC_NOINLINE inline std::string within_schema_bounds(
 			std::string_view value,
 			std::string_view substitute_when_empty,
 			std::size_t maximum_length)
@@ -376,6 +381,7 @@ namespace sesh_ai::daw
 
 			return bounded;
 		}
+		SESH_AI_MSVC_OPTIMIZATION_ON
 	}
 
 	// ---------------------------------------------------------------------------

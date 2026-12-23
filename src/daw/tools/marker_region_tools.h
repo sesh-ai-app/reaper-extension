@@ -208,6 +208,7 @@
 #include <variant>
 #include <vector>
 
+#include <compiler_workarounds.h>
 #include <daw/object_resolver.h>
 #include <daw/tool_executor.h>
 
@@ -878,7 +879,11 @@ namespace sesh_ai::daw::tools
 
 		// Truncated to the schema's bound, never substituted. An unnamed marker is a
 		// marker REAPER allows, and both name definitions omit `minLength`.
-		inline std::string within_name_bounds(std::string_view name)
+		//
+		// Kept out of MSVC 14.52's optimizer, which miscompiles this shape of helper once
+		// it is inlined into an initialiser — see `compiler_workarounds.h`.
+		SESH_AI_MSVC_OPTIMIZATION_OFF
+		SESH_AI_MSVC_NOINLINE inline std::string within_name_bounds(std::string_view name)
 		{
 			std::string bounded{name};
 
@@ -889,6 +894,7 @@ namespace sesh_ai::daw::tools
 
 			return bounded;
 		}
+		SESH_AI_MSVC_OPTIMIZATION_ON
 
 		// The identity and bounds the Object Resolver reads, lifted out of what the host
 		// reported, so that resolution runs against exactly the struct requirement 7.8
