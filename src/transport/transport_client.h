@@ -527,6 +527,39 @@ namespace sesh_ai::transport {
 	}
 
 	// -----------------------------------------------------------------------
+	// A refused certificate
+	// -----------------------------------------------------------------------
+
+	// The line written when the server's certificate or host name fails verification
+	// (decision D7, requirement 26.3).
+	//
+	// The certificate patch refuses the TLS handshake, so the WebSocket never opens
+	// and the Socket.IO handshake carrying the `auth` is never sent. The library then
+	// reports a failure with no server code, which `classify_handshake_rejection`
+	// reads as `network_or_timeout`, and the client backs off. This line is the only
+	// thing that tells the producer, or whoever reads their log, why.
+	//
+	// It names the host and OpenSSL's reason and nothing else. There is no parameter
+	// a token could arrive through: the refusal happens before the handshake exists,
+	// and the line is built from the host the connection was made to and a reason
+	// OpenSSL chose from its own fixed texts.
+	inline std::string describe_certificate_refusal(std::string_view host, std::string_view reason)
+	{
+		std::string line{"Refused the TLS certificate presented by "};
+
+		line.append(host);
+		line.append(": ");
+		line.append(reason);
+		line.append(". The connection was closed before the Sesh AI handshake was sent.");
+
+		return line;
+	}
+
+	// Where SocketIoConnection hands that line. Called on the Socket.IO client's io
+	// thread, so whatever is behind it must be safe to call from there.
+	using certificate_refusal_reporter = std::function<void(std::string_view line)>;
+
+	// -----------------------------------------------------------------------
 	// The retry-once bound, as a state
 	// -----------------------------------------------------------------------
 
@@ -1255,7 +1288,8 @@ namespace sesh_ai::transport {
 
 	// socket.io-client-cpp behind `SocketConnection`. Defined in
 	// transport_client.cpp, which is the one translation unit here that includes the
-	// library — and which does not compile on a machine that has not populated it.
+	// library. It is compiled into the shared library only, which is the one target
+	// CMakeLists.txt fetches the library for.
 	//
 	// The client is held through a pointer to a forward-declared type, so this header
 	// stays free of sio_client.h. That makes the destructor out-of-line by necessity,
@@ -1265,9 +1299,16 @@ namespace sesh_ai::transport {
 	// The callbacks it installs report into the TransportClient it is given, which is
 	// why the reference is a constructor argument rather than a setter: a connection
 	// with no reporting target is not constructible.
+	//
+	// The client verifies the server's certificate and host name, through the patch
+	// applied to the library at fetch time and the operating system's trust roots
+	// (decision D7, transport/platform_trust_roots.h). A refusal is reported to
+	// `report_certificate_refusal` as one `describe_certificate_refusal` line, on the
+	// library's io thread, and then reaches the TransportClient as a failure with no
+	// code, which backs off.
 	class SocketIoConnection final : public SocketConnection {
 	public:
-		SocketIoConnection();
+		explicit SocketIoConnection(certificate_refusal_reporter report_certificate_refusal);
 		~SocketIoConnection() override;
 
 		SocketIoConnection(const SocketIoConnection&) = delete;
@@ -1286,6 +1327,9 @@ namespace sesh_ai::transport {
 		void close() override;
 
 	private:
+		// Declared before the client, which calls it, so it is constructed first.
+		certificate_refusal_reporter report_certificate_refusal_;
+
 		sio::client* client_ = nullptr;
 		TransportClient* transport_client_ = nullptr;
 

@@ -204,7 +204,7 @@ jobs:
     runs-on: ${{ matrix.os }}
 
     # Well above the slowest honest run — a cold leg downloads hundreds of
-    # megabytes, builds the wrapper from source, and builds three vcpkg ports —
+    # megabytes, builds the wrapper from source, and builds four vcpkg ports —
     # and well under the six-hour default, which is long enough that a wedged leg
     # burns an afternoon of runner time before anyone notices. The number is a
     # circuit breaker, not a budget: if a leg ever gets close, the fix is to find
@@ -304,7 +304,7 @@ jobs:
           name: ui-static-assets
           path: ui/dist
 
-      # vcpkg's own default binary cache directory. Caching it means the three
+      # vcpkg's own default binary cache directory. Caching it means the four
       # pinned ports are compiled once per platform per manifest change instead of
       # once per run. The key carries the baseline as well as the manifest hash,
       # because a baseline move can change what a version resolves to.

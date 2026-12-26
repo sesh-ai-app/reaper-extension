@@ -44,6 +44,11 @@ target_link_libraries(sesh_ai_tests PRIVATE sesh_ai_compiler_warnings)
 # does not inherit it.
 target_link_libraries(sesh_ai_tests PRIVATE sesh_ai_platform_floor)
 
+# `/bigobj` under MSVC. This target is the one that needs it: a Debug build of
+# tests/entry/extension_composition_test.cpp exceeds COFF's default section limit.
+# See the interface target's comment in the root CMakeLists.
+target_link_libraries(sesh_ai_tests PRIVATE sesh_ai_object_format)
+
 # The CEF subprocess helper's executable name as the root CMakeLists.txt builds it.
 # tests/entry/cef_subprocess_helper_location_test.cpp asserts it is the name the
 # extension looks for at run time, which is written separately in src/ui/ui_host.h. If

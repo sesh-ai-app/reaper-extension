@@ -3,9 +3,9 @@
 // PKCE's `S256` code challenge method is `base64url(SHA256(ascii(code_verifier)))`
 // (RFC 7636 §4.2), so the authorization code flow cannot be run without a SHA-256.
 // Nothing already in this build provides one: nlohmann/json parses JSON, the schema
-// validator validates, and the Socket.IO client's TLS stack — which would have brought
-// OpenSSL with it — is declared but not populated, and is in any case not a dependency
-// the auth component should acquire a hash from.
+// validator validates, and OpenSSL, which the Socket.IO client's TLS brings in, is linked
+// into the shared library only and not into the Catch2 suite that tests this. It is in
+// any case not a dependency the auth component should acquire a hash from.
 //
 // So it is implemented here. Writing a primitive by hand deserves a justification, and
 // this is it: a hash is the one primitive where doing so carries no key material, no

@@ -73,6 +73,8 @@
 #include <utility>
 #include <vector>
 
+#include <compiler_workarounds.h>
+
 namespace sesh_ai::transport {
 
 	// ---------------------------------------------------------------------------
@@ -130,7 +132,11 @@ namespace sesh_ai::transport {
 	// rather than reached for: that one is `daw`'s and takes the two bounds in the order
 	// its own fields need, and a transport header reaching into another namespace's
 	// `detail` for three lines is a coupling worth not having.
-	inline std::string within_written_bounds(
+	//
+	// Kept out of MSVC 14.52's optimizer, which miscompiles this shape of helper once it
+	// is inlined into an initialiser — see `compiler_workarounds.h`.
+	SESH_AI_MSVC_OPTIMIZATION_OFF
+	SESH_AI_MSVC_NOINLINE inline std::string within_written_bounds(
 		std::string_view value,
 		std::string_view substitute_when_empty,
 		std::size_t maximum_length)
@@ -143,6 +149,7 @@ namespace sesh_ai::transport {
 
 		return bounded;
 	}
+	SESH_AI_MSVC_OPTIMIZATION_ON
 
 	// `#RRGGBB`, which is the exact inverse of `ToolInputReader::optional_color`'s parse.
 	//

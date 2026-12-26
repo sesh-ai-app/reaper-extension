@@ -144,6 +144,7 @@
 #include <variant>
 #include <vector>
 
+#include <compiler_workarounds.h>
 #include <daw/tool_executor.h>
 
 namespace sesh_ai::daw::tools
@@ -532,7 +533,13 @@ namespace sesh_ai::daw::tools
 
 	namespace detail
 	{
-		inline std::string bounded_fx_string(
+		// A `maxLength` with a `minLength` of one: shortened, and substituted when empty.
+		//
+		// This helper and the next are kept out of MSVC 14.52's optimizer, which
+		// miscompiles them once inlined into a result's initialiser — see
+		// `compiler_workarounds.h`.
+		SESH_AI_MSVC_OPTIMIZATION_OFF
+		SESH_AI_MSVC_NOINLINE inline std::string bounded_fx_string(
 			std::string_view value,
 			std::string_view substitute_when_empty,
 			std::size_t maximum_length)
@@ -550,7 +557,9 @@ namespace sesh_ai::daw::tools
 		// A `maxLength` with no `minLength`: empty stays empty rather than gaining a
 		// substitute, because an absent vendor is absent and inventing one would have
 		// the agent telling the producer who made their FX.
-		inline std::string bounded_optional_fx_string(std::string_view value, std::size_t maximum_length)
+		SESH_AI_MSVC_NOINLINE inline std::string bounded_optional_fx_string(
+			std::string_view value,
+			std::size_t maximum_length)
 		{
 			std::string bounded{value};
 
@@ -561,6 +570,7 @@ namespace sesh_ai::daw::tools
 
 			return bounded;
 		}
+		SESH_AI_MSVC_OPTIMIZATION_ON
 
 		inline std::string describe_index(int index)
 		{

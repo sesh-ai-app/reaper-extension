@@ -104,6 +104,8 @@
 #include <utility>
 #include <vector>
 
+#include <compiler_workarounds.h>
+
 namespace sesh_ai::daw
 {
 	// The prefix that marks an undo entry as the agent's work, and the separator
@@ -166,7 +168,12 @@ namespace sesh_ai::daw
 	//
 	// Truncated to the schema's limit from the right, which cannot damage the prefix —
 	// the prefix is nine characters and the limit is 512.
-	inline std::string compose_agent_undo_description(std::string_view tool_name)
+	//
+	// This function and the next are kept out of MSVC 14.52's optimizer, which
+	// miscompiles this shape of helper once it is inlined into an initialiser — see
+	// `compiler_workarounds.h`.
+	SESH_AI_MSVC_OPTIMIZATION_OFF
+	SESH_AI_MSVC_NOINLINE inline std::string compose_agent_undo_description(std::string_view tool_name)
 	{
 		std::string description{agent_undo_description_prefix};
 		description += agent_undo_description_separator;
@@ -181,7 +188,7 @@ namespace sesh_ai::daw
 	}
 
 	// REAPER's own words for an entry, in a form the schemas accept.
-	inline std::string normalise_undo_entry_description(std::string_view description)
+	SESH_AI_MSVC_NOINLINE inline std::string normalise_undo_entry_description(std::string_view description)
 	{
 		std::string normalised{description.empty() ? unnamed_undo_entry_description : description};
 
@@ -192,6 +199,7 @@ namespace sesh_ai::daw
 
 		return normalised;
 	}
+	SESH_AI_MSVC_OPTIMIZATION_ON
 
 	// What REAPER's undo stack looks like from this side.
 	//

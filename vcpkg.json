@@ -18,6 +18,10 @@
 		{
 			"name": "catch2",
 			"version>=": "3.16.0"
+		},
+		{
+			"name": "openssl",
+			"version>=": "3.6.4#1"
 		}
 	],
 	"overrides": [
@@ -33,6 +37,11 @@
 		{
 			"name": "catch2",
 			"version": "3.16.0"
+		},
+		{
+			"name": "openssl",
+			"version": "3.6.4",
+			"port-version": 1
 		}
 	]
 }
