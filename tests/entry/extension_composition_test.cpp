@@ -459,7 +459,7 @@ TEST_CASE("the bridge's inbound half answers where it should", "[composition][br
 	SECTION("a view model arriving from JavaScript is refused on its declared direction")
 	{
 		// The bridge pointed the wrong way round. `ui_host.h` declares which direction
-		// each of the ten names travels, so this is answered from the contract rather
+		// each of the twelve names travels, so this is answered from the contract rather
 		// than from a guess about what the name means.
 		REQUIRE_FALSE(composed.send_from_javascript("view:connection_state", "{}"));
 		REQUIRE(composed.graph().dispatcher_sink().refused_message_count() == 1);

@@ -22,9 +22,11 @@ import {
 	confirmationRejectionBridgeMessageName,
 	confirmationResolutionBridgeMessageName,
 	connectionStateBridgeMessageName,
+	panelSignInBridgeMessageName,
 	pendingConfirmationBridgeMessageName,
 	producerPromptBridgeMessageName,
 	scriptDownloadBridgeMessageName,
+	signInStateBridgeMessageName,
 	streamErrorBridgeMessageName,
 	streamIngestBridgeMessageName,
 	type BridgeMessageName,
@@ -34,9 +36,12 @@ import type {
 	ConfirmationDecisionPayload,
 	ConfirmationResolutionView,
 	ConnectionStateView,
+	PanelSignInPayload,
 	PendingConfirmationView,
 	ProducerPromptPayload,
 	ScriptDownloadPayload,
+	SettingProblem,
+	SignInStateView,
 	StreamErrorView,
 	StreamIngestDisplay,
 } from './payloads';
@@ -215,6 +220,58 @@ export const connectionStateViewArbitrary = payloadArbitrary<ConnectionStateView
 	),
 });
 
+// The sign-in generators build each object as a literal in `map` rather than through
+// `fc.record`, whose objects do not share `JSON.parse`'s prototype and so fail the
+// round-trip properties' strict equality. `payloadArbitrary` does the same through
+// `Object.fromEntries`, but it takes one record per type and these types are unions.
+const settingProblemArbitrary: fc.Arbitrary<SettingProblem> = fc.oneof(
+	fc.tuple(
+		fc.constantFrom('missing' as const, 'invalid' as const),
+		fc.constantFrom(
+			'SESH_AI_SERVER_HOST' as const,
+			'SESH_AI_COGNITO_AUTHORIZATION_ENDPOINT' as const,
+			'SESH_AI_COGNITO_TOKEN_ENDPOINT' as const,
+			'SESH_AI_COGNITO_CLIENT_ID' as const,
+			'SESH_AI_COGNITO_REDIRECT_URI' as const,
+			'SESH_AI_COGNITO_SCOPES' as const,
+		),
+	).map(([kind, setting]): SettingProblem => ({ kind, setting })),
+	fc.constant(null).map((): SettingProblem => ({ kind: 'malformedSettingsFile' })),
+);
+
+/**
+ * One generator per branch of the schema's conditionals rather than one record with every
+ * field optional: a failure reason outside `failed`, or a problem list outside
+ * `notConfigured`, is a payload the schema refuses and so not a valid case.
+ */
+export const signInStateViewArbitrary: fc.Arbitrary<SignInStateView> = fc.oneof(
+	fc
+		.constantFrom(
+			'signedOut' as const,
+			'awaitingSignIn' as const,
+			'exchangingCode' as const,
+			'signedIn' as const,
+			'refreshing' as const,
+		)
+		.map((state): SignInStateView => ({ state, settingProblems: [] })),
+	textArbitrary(200).map((failureReason): SignInStateView => ({
+		state: 'failed',
+		failureReason,
+		settingProblems: [],
+	})),
+	fc
+		.tuple(settingProblemArbitrary, fc.array(settingProblemArbitrary, { maxLength: 6 }))
+		.map(([first, rest]): SignInStateView => ({
+			state: 'notConfigured',
+			settingProblems: [first, ...rest],
+		})),
+);
+
+/** `{}`, the only payload `panel-sign-in.schema.json` accepts. A fresh object per draw. */
+export const panelSignInPayloadArbitrary: fc.Arbitrary<PanelSignInPayload> = fc
+	.constant(null)
+	.map((): PanelSignInPayload => ({}));
+
 /**
  * One arbitrary per bridge message name, keyed by the name. Typed as a total record over
  * `BridgeMessageName`, so a name added to the contract without a generator here is a
@@ -233,6 +290,8 @@ export const payloadArbitraryForBridgeMessage: Readonly<
 	[streamIngestBridgeMessageName]: streamIngestDisplayArbitrary,
 	[streamErrorBridgeMessageName]: streamErrorViewArbitrary,
 	[connectionStateBridgeMessageName]: connectionStateViewArbitrary,
+	[signInStateBridgeMessageName]: signInStateViewArbitrary,
+	[panelSignInBridgeMessageName]: panelSignInPayloadArbitrary,
 };
 
 /** A name and a payload valid for it, drawn together. */
@@ -246,7 +305,7 @@ export const bridgeMessageWithPayloadArbitrary: fc.Arbitrary<{
 		payload,
 	})));
 
-/** A string that is not one of the ten names, for the unknown-name properties. */
+/** A string that is not one of the twelve names, for the unknown-name properties. */
 export const unknownBridgeMessageNameArbitrary: fc.Arbitrary<string> = fc
 	.string({ minLength: 1, maxLength: 48 })
 	.filter(

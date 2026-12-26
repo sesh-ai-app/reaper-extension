@@ -47,12 +47,14 @@
 // a different toolchain and the two never meet, so a name that drifts is not a build
 // failure on either side. It is a panel that quietly stops showing one thing.
 //
-// So the ten names, their direction, and the schema each payload is described by are
+// So the twelve names, their direction, and the schema each payload is described by are
 // declared once, below, and `ui/` reads them from the generated bundle rather than
-// spelling its own. The split between the four protocol payloads carried verbatim and
-// the six view models is design.md's "The CEF bridge contract"; the short version is
-// that a view model carries fields the C++ side derived and no protocol schema has, so
-// forwarding a payload instead would mean re-deriving them in TypeScript.
+// spelling its own. The split between the four protocol payloads carried verbatim, the
+// seven view models, and the one panel request is design.md's "The CEF bridge
+// contract"; the short version is that a view model carries fields the C++ side derived
+// and no protocol schema has, so forwarding a payload instead would mean re-deriving
+// them in TypeScript, and a panel request asks the extension itself for something and
+// never reaches the server.
 //
 // They live in this header rather than beside `javascript_bridge_receive_function()` in
 // `ui/cef_browser_host.h`, which is where they were first proposed, for the reason that
@@ -272,7 +274,7 @@ namespace sesh_ai::ui {
 	// The bridge message names (design "The CEF bridge contract")
 	// ---------------------------------------------------------------------------
 	//
-	// Ten names, declared once, because the two halves of the bridge are written in
+	// Twelve names, declared once, because the two halves of the bridge are written in
 	// different languages and compiled by different toolchains. Nothing links them: a
 	// C++ side publishing `view:connection_status` to a TypeScript side listening for
 	// `view:connection_state` produces no error anywhere — the panel simply never
@@ -280,7 +282,7 @@ namespace sesh_ai::ui {
 	// why. So the names are data here, and `ui/dist` reads them from the generated
 	// bundle rather than spelling its own.
 	//
-	// The set is split by what the payload is, and the two halves are governed
+	// The set is split by what the payload is, and the three parts are governed
 	// differently:
 	//
 	//   - **Protocol payloads, verbatim.** The name *is* the envelope type and the
@@ -288,14 +290,20 @@ namespace sesh_ai::ui {
 	//     the ReaScript download routed straight through (requirement 5.7), and the
 	//     three outbound types the UI originates.
 	//   - **View models.** Already decoded by the C++ side, carrying fields no
-	//     protocol schema has, and described by `bridge-messages/*.schema.json`. Six
+	//     protocol schema has, and described by `bridge-messages/*.schema.json`. Seven
 	//     of them.
+	//   - **Panel requests.** The panel asking the extension itself to do something,
+	//     with nothing about it going to the server. Described by
+	//     `bridge-messages/*.schema.json` like a view model, but travelling the other
+	//     way. One of them: `panel:sign_in` (requirement 30.4, ADR 0022's 2026-12-26
+	//     amendment).
 	//
-	// The `view:` namespace is not one of the seven `envelope.schema.json` enumerates,
-	// and that is load-bearing rather than decorative: a view model name can never be
-	// mistaken for an envelope type, and a view model accidentally pushed onto the
-	// outbound queue is refused by the envelope schema rather than sent to a server
-	// with no handler for it. The static assertions below hold both halves to that.
+	// Neither the `view:` namespace nor the `panel:` namespace is one of the seven
+	// `envelope.schema.json` enumerates, and that is load-bearing rather than
+	// decorative: neither kind of name can be mistaken for an envelope type, and one
+	// accidentally pushed onto the outbound queue is refused by the envelope schema
+	// rather than sent to a server with no handler for it. The static assertions below
+	// hold all three parts to that.
 
 	// Every field crossing this bridge is camelCase, matching the protocol schemas.
 	// C++ members stay snake_case and the serialiser translates — so
@@ -307,6 +315,9 @@ namespace sesh_ai::ui {
 
 	// The namespace every view model name carries.
 	inline constexpr std::string_view view_bridge_message_namespace{"view:"};
+
+	// The namespace every panel request name carries.
+	inline constexpr std::string_view panel_bridge_message_namespace{"panel:"};
 
 	// ---- Protocol payloads, verbatim -----------------------------------------
 
@@ -356,6 +367,21 @@ namespace sesh_ai::ui {
 		"view:connection_state"
 	};
 
+	// The Token Manager's state, as a view model (requirements 30.1, 30.3, 30.6). Kept
+	// apart from `view:connection_state` because the two are independent: a producer
+	// can be signed in and disconnected. Carries no token, expiry, verifier,
+	// authorization code, or authorization URL, and `sign-in-state.schema.json` says so
+	// with `additionalProperties: false` (requirement 30.2).
+	inline constexpr std::string_view sign_in_state_bridge_message_name{"view:sign_in_state"};
+
+	// ---- Panel requests -------------------------------------------------------
+
+	// The producer pressed the sign-in button (requirements 30.1, 30.4). The payload is
+	// `{}`, because the UI Host refuses an empty payload and there is nothing to say,
+	// and `panel-sign-in.schema.json` refuses anything else. Whether it starts a sign-in
+	// depends on the sign-in state, and that gate is the main thread's (requirement 30.7).
+	inline constexpr std::string_view panel_sign_in_bridge_message_name{"panel:sign_in"};
+
 	// ---- The sets, by direction ----------------------------------------------
 
 	enum class BridgeMessageDirection {
@@ -368,24 +394,26 @@ namespace sesh_ai::ui {
 		from_javascript
 	};
 
-	inline constexpr std::array<std::string_view, 7> bridge_messages_to_javascript{
+	inline constexpr std::array<std::string_view, 8> bridge_messages_to_javascript{
 		script_download_bridge_message_name,
 		pending_confirmation_bridge_message_name,
 		confirmation_resolution_bridge_message_name,
 		agent_response_bridge_message_name,
 		stream_ingest_bridge_message_name,
 		stream_error_bridge_message_name,
-		connection_state_bridge_message_name
+		connection_state_bridge_message_name,
+		sign_in_state_bridge_message_name
 	};
 
-	inline constexpr std::array<std::string_view, 3> bridge_messages_from_javascript{
+	inline constexpr std::array<std::string_view, 4> bridge_messages_from_javascript{
 		producer_prompt_bridge_message_name,
 		confirmation_approval_bridge_message_name,
-		confirmation_rejection_bridge_message_name
+		confirmation_rejection_bridge_message_name,
+		panel_sign_in_bridge_message_name
 	};
 
 	// Both halves, for a test or a UI that wants to enumerate the contract.
-	inline constexpr std::array<std::string_view, 10> all_bridge_message_names{
+	inline constexpr std::array<std::string_view, 12> all_bridge_message_names{
 		script_download_bridge_message_name,
 		producer_prompt_bridge_message_name,
 		confirmation_approval_bridge_message_name,
@@ -395,18 +423,29 @@ namespace sesh_ai::ui {
 		agent_response_bridge_message_name,
 		stream_ingest_bridge_message_name,
 		stream_error_bridge_message_name,
-		connection_state_bridge_message_name
+		connection_state_bridge_message_name,
+		sign_in_state_bridge_message_name,
+		panel_sign_in_bridge_message_name
 	};
 
 	// ---- Classification -------------------------------------------------------
 
 	// True when the name carries the `view:` namespace, which is exactly the view
-	// model half of the set.
+	// model part of the set.
 	constexpr bool is_view_model_bridge_message(std::string_view message_name)
 	{
 		return message_name.size() > view_bridge_message_namespace.size()
 			&& message_name.substr(0, view_bridge_message_namespace.size())
 				== view_bridge_message_namespace;
+	}
+
+	// True when the name carries the `panel:` namespace, which is exactly the panel
+	// request part of the set.
+	constexpr bool is_panel_request_bridge_message(std::string_view message_name)
+	{
+		return message_name.size() > panel_bridge_message_namespace.size()
+			&& message_name.substr(0, panel_bridge_message_namespace.size())
+				== panel_bridge_message_namespace;
 	}
 
 	// Which direction a name travels. Empty for a name that is not in the set at all —
@@ -483,6 +522,14 @@ namespace sesh_ai::ui {
 			return "bridge-messages/connection-state.schema.json";
 		}
 
+		if (message_name == sign_in_state_bridge_message_name) {
+			return "bridge-messages/sign-in-state.schema.json";
+		}
+
+		if (message_name == panel_sign_in_bridge_message_name) {
+			return "bridge-messages/panel-sign-in.schema.json";
+		}
+
 		return std::string_view{};
 	}
 
@@ -539,8 +586,22 @@ namespace sesh_ai::ui {
 			&& !detail::names_an_envelope_namespace(agent_response_bridge_message_name)
 			&& !detail::names_an_envelope_namespace(stream_ingest_bridge_message_name)
 			&& !detail::names_an_envelope_namespace(stream_error_bridge_message_name)
-			&& !detail::names_an_envelope_namespace(connection_state_bridge_message_name),
+			&& !detail::names_an_envelope_namespace(connection_state_bridge_message_name)
+			&& !detail::names_an_envelope_namespace(sign_in_state_bridge_message_name),
 		"a view model bridge message must not name an envelope namespace"
+	);
+
+	// The same for the panel request, which matters more here than for a view model:
+	// `panel:sign_in` travels from JavaScript, the direction the verbatim protocol
+	// payloads travel on their way onto the outbound queue. If it were ever pushed there
+	// by mistake, `envelope.schema.json` refuses its type and the Envelope Codec sends
+	// nothing (requirement 30.4). Reusing a protocol namespace such as `request:` would
+	// have made the same mistake a valid envelope. The namespace itself is asserted as
+	// well as the name, so a second panel request cannot pick a namespace that is one.
+	static_assert(
+		!detail::names_an_envelope_namespace("panel:any_request")
+			&& !detail::names_an_envelope_namespace(panel_sign_in_bridge_message_name),
+		"a panel request bridge message must not name an envelope namespace"
 	);
 
 	// And the verbatim half is the other way round: each one is a real envelope type,

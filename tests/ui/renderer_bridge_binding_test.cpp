@@ -173,7 +173,7 @@ TEST_CASE("the names both processes agree on are the contract's", "[bridge][rend
 	// The renderer's copy of the scheme cannot include `ui_host.h`, so it is held to it.
 	CHECK(sesh_ai::ui::panel_page_url_scheme == sesh_ai::ui::local_asset_url_scheme);
 
-	// The process message name is transport, not one of the ten bridge messages, so it
+	// The process message name is transport, not one of the twelve bridge messages, so it
 	// can never be mistaken for one in a log or a routing table.
 	CHECK_FALSE(sesh_ai::ui::is_bridge_message_name(
 		sesh_ai::ui::message_from_javascript_process_message_name

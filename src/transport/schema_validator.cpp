@@ -1,4 +1,4 @@
-// The real validator: the 65 vendored files read off disk, compiled once, and
+// The real validator: the 67 vendored files read off disk, compiled once, and
 // validated against by path.
 //
 // Everything that needs nlohmann/json or json-schema-validator is here, which is
@@ -29,7 +29,7 @@
 // the error handler collects, every entry point is wrapped, and a validation failure
 // is a result rather than a control-flow event.
 //
-// No digest verification here. `cmake/VerifySchemaBundle.cmake` hashes all 65 files
+// No digest verification here. `cmake/VerifySchemaBundle.cmake` hashes all 67 files
 // on every build and fails the build on a mismatch; requirement 4.6 is explicit that
 // this is a build step and never a runtime condition.
 

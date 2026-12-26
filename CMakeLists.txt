@@ -1043,9 +1043,9 @@ configure_file(
 # choice here and the right one twice over. A check over file *contents* whose
 # skip condition is a *timestamp* is only as strong as the timestamps, and the
 # thing being defended against is a file that was replaced. And a stamp needs the
-# 65 schema files in DEPENDS, which turns a deleted one into make reporting no
+# 67 schema files in DEPENDS, which turns a deleted one into make reporting no
 # rule to build it — an error that says nothing about the bundle. The cost is one
-# short-lived process and 59 hashes of small files per build, which does not
+# short-lived process and 67 hashes of small files per build, which does not
 # register beside a single C++ translation unit.
 add_custom_target(sesh_ai_verify_schema_bundle ALL
 	COMMAND "${CMAKE_COMMAND}"

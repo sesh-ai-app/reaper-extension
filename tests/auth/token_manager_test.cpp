@@ -11,6 +11,7 @@
 // (17.4), and that no token material reaches a log line or a failure reason (26.4).
 
 #include <chrono>
+#include <cstddef>
 #include <optional>
 #include <string>
 
@@ -25,7 +26,9 @@ using sesh_ai::auth::operation_outcome;
 using sesh_ai::auth::parse_redirect_url;
 using sesh_ai::auth::percent_encode_component;
 using sesh_ai::auth::refresh_lead_time;
+using sesh_ai::auth::refresh_retry_delay;
 using sesh_ai::auth::secret_string;
+using sesh_ai::auth::token_endpoint_request;
 using sesh_ai::auth::token_endpoint_response;
 using sesh_ai::auth::token_grant;
 using sesh_ai::auth::TokenManager;
@@ -72,6 +75,33 @@ namespace
 	};
 
 	constexpr std::chrono::seconds one_hour{3600};
+
+	// A token endpoint that takes time to answer: it moves the clock on by
+	// `duration_of_each_exchange` before handing back the scripted response, the way an
+	// attempt that runs to the CEF Token Endpoint's 15-second timeout would. Used to tell the
+	// time an attempt completed from the time it started.
+	class ClockAdvancingTokenEndpoint final : public sesh_ai::auth::TokenEndpoint
+	{
+	public:
+		ClockAdvancingTokenEndpoint(ScriptedTokenEndpoint& scripted_endpoint, ManualClock& clock)
+			: scripted_endpoint_{scripted_endpoint}
+			, clock_{clock}
+		{
+		}
+
+		token_endpoint_response exchange(const token_endpoint_request& request) override
+		{
+			clock_.advance(duration_of_each_exchange);
+
+			return scripted_endpoint_.exchange(request);
+		}
+
+		std::chrono::seconds duration_of_each_exchange{0};
+
+	private:
+		ScriptedTokenEndpoint& scripted_endpoint_;
+		ManualClock& clock_;
+	};
 }
 
 TEST_CASE("beginning a sign-in presents the managed login page", "[auth][token_manager]")
@@ -574,7 +604,7 @@ TEST_CASE("a refresh that cannot reach the endpoint keeps the session alive",
 	"[auth][token_manager]")
 {
 	// The lead time exists so that this is survivable: the existing token is still valid, so
-	// the next tick tries again and the producer notices nothing.
+	// the Network Worker tries again at the retry time and the producer notices nothing.
 	authentication_fixture fixture;
 
 	fixture.token_endpoint.scripted_responses.push_back(successful_token_response(3600));
@@ -599,12 +629,222 @@ TEST_CASE("a refresh that cannot reach the endpoint keeps the session alive",
 	REQUIRE(fixture.token_manager.has_usable_access_token());
 	REQUIRE(fixture.token_manager.usable_access_token()->reveal() ==
 		std::string{example_access_token});
+
+	// Not due again at once (decision D9): the next attempt waits 30 seconds.
+	REQUIRE_FALSE(fixture.token_manager.refresh_due());
+	REQUIRE(fixture.token_manager.time_until_refresh_due() == refresh_retry_delay);
+
+	// Thirty seconds later, on a working network.
+	fixture.clock.advance(refresh_retry_delay);
+
+	const std::optional<operation_outcome> retried = fixture.token_manager.refresh_if_due();
+
+	REQUIRE(retried.has_value());
+	REQUIRE(retried->succeeded);
+	REQUIRE(fixture.token_manager.usable_access_token()->reveal() ==
+		std::string{example_rotated_access_token});
+}
+
+TEST_CASE("a failed refresh is next due 30 seconds after the attempt completed",
+	"[auth][token_manager]")
+{
+	// Completion, not start: an attempt that runs to the CEF Token Endpoint's 15-second timeout
+	// still waits the full 30 seconds afterwards.
+	authentication_fixture fixture;
+	ClockAdvancingTokenEndpoint slow_endpoint{fixture.token_endpoint, fixture.clock};
+
+	TokenManager token_manager{
+		test_configuration(), fixture.login_page, slow_endpoint, fixture.random_source,
+		fixture.clock.reader()};
+
+	fixture.token_endpoint.scripted_responses.push_back(successful_token_response(3600));
+
+	sign_in(token_manager, fixture.login_page);
+
+	fixture.clock.advance(std::chrono::seconds{3300});
+
+	const sesh_ai::auth::steady_clock::time_point started = fixture.clock.now();
+
+	slow_endpoint.duration_of_each_exchange = std::chrono::seconds{15};
+
+	const std::optional<operation_outcome> failed = token_manager.refresh_if_due();
+
+	REQUIRE(failed.has_value());
+	REQUIRE_FALSE(failed->succeeded);
+	REQUIRE(failed->retryable);
+	REQUIRE(fixture.clock.now() == started + std::chrono::seconds{15});
+	REQUIRE(token_manager.time_until_refresh_due() == refresh_retry_delay);
+
+	fixture.clock.advance(refresh_retry_delay - std::chrono::seconds{1});
+
+	REQUIRE_FALSE(token_manager.refresh_due());
+
+	fixture.clock.advance(std::chrono::seconds{1});
+
+	REQUIRE(token_manager.refresh_due());
+}
+
+TEST_CASE("repeated transport failures space each retry 30 seconds apart, past expiry",
+	"[auth][token_manager]")
+{
+	// Every further failure moves the retry time on again, and the retries do not stop when the
+	// access token expires: the refresh token is still good and is the only way back.
+	authentication_fixture fixture;
+
+	fixture.token_endpoint.scripted_responses.push_back(successful_token_response(3600));
+
+	sign_in(fixture.token_manager, fixture.login_page);
+
+	fixture.clock.advance(std::chrono::seconds{3300});
+
+	// Nothing further is scripted, so every refresh is a transport failure. Twenty attempts
+	// at 30-second spacing take ten minutes, well past the token's expiry five minutes in.
+	const std::size_t attempts = 20;
+
+	for (std::size_t attempt = 0; attempt < attempts; ++attempt)
+	{
+		const std::optional<operation_outcome> failed = fixture.token_manager.refresh_if_due();
+
+		REQUIRE(failed.has_value());
+		REQUIRE_FALSE(failed->succeeded);
+		REQUIRE(failed->retryable);
+		REQUIRE(fixture.token_manager.state() == authentication_state::signed_in);
+		REQUIRE(fixture.token_manager.time_until_refresh_due() == refresh_retry_delay);
+
+		// A worker waking early finds nothing to do.
+		fixture.clock.advance(refresh_retry_delay - std::chrono::seconds{1});
+
+		REQUIRE_FALSE(fixture.token_manager.refresh_if_due().has_value());
+
+		fixture.clock.advance(std::chrono::seconds{1});
+	}
+
+	REQUIRE(fixture.token_endpoint.received_requests.size() == 1 + attempts);
+	REQUIRE_FALSE(fixture.token_manager.has_usable_access_token());
 	REQUIRE(fixture.token_manager.refresh_due());
 
-	// A minute later, on a working network.
-	fixture.clock.advance(std::chrono::seconds{60});
+	// Each attempt still carried the refresh token, unchanged.
+	REQUIRE(fixture.token_endpoint.received_requests.back().refresh_token.reveal() ==
+		std::string{example_refresh_token});
+}
 
-	REQUIRE(fixture.token_manager.refresh_access_token().succeeded);
+TEST_CASE("a refresh that succeeds after failures schedules from the new lifetime",
+	"[auth][token_manager]")
+{
+	authentication_fixture fixture;
+
+	token_endpoint_response unreachable;
+
+	unreachable.transport_succeeded = false;
+
+	fixture.token_endpoint.scripted_responses.push_back(successful_token_response(3600));
+	fixture.token_endpoint.scripted_responses.push_back(unreachable);
+	fixture.token_endpoint.scripted_responses.push_back(unreachable);
+	fixture.token_endpoint.scripted_responses.push_back(
+		successful_token_response(3600, example_rotated_access_token, nullptr));
+
+	sign_in(fixture.token_manager, fixture.login_page);
+
+	fixture.clock.advance(std::chrono::seconds{3300});
+
+	REQUIRE_FALSE(fixture.token_manager.refresh_if_due()->succeeded);
+
+	fixture.clock.advance(refresh_retry_delay);
+
+	REQUIRE_FALSE(fixture.token_manager.refresh_if_due()->succeeded);
+
+	fixture.clock.advance(refresh_retry_delay);
+
+	const std::optional<operation_outcome> refreshed = fixture.token_manager.refresh_if_due();
+
+	REQUIRE(refreshed.has_value());
+	REQUIRE(refreshed->succeeded);
+	REQUIRE(fixture.token_manager.usable_access_token()->reveal() ==
+		std::string{example_rotated_access_token});
+	REQUIRE(fixture.token_manager.time_until_access_token_expiry() == one_hour);
+	REQUIRE(fixture.token_manager.time_until_refresh_due() == std::chrono::seconds{3300});
+}
+
+TEST_CASE("a refused refresh after transport failures clears the session",
+	"[auth][token_manager]")
+{
+	authentication_fixture fixture;
+
+	token_endpoint_response unreachable;
+
+	unreachable.transport_succeeded = false;
+
+	token_endpoint_response refused;
+
+	refused.transport_succeeded = true;
+	refused.http_status_code = 400;
+	refused.error = "invalid_grant";
+
+	fixture.token_endpoint.scripted_responses.push_back(successful_token_response(3600));
+	fixture.token_endpoint.scripted_responses.push_back(unreachable);
+	fixture.token_endpoint.scripted_responses.push_back(refused);
+
+	sign_in(fixture.token_manager, fixture.login_page);
+
+	fixture.clock.advance(std::chrono::seconds{3300});
+
+	REQUIRE_FALSE(fixture.token_manager.refresh_if_due()->succeeded);
+
+	fixture.clock.advance(refresh_retry_delay);
+
+	const std::optional<operation_outcome> outcome = fixture.token_manager.refresh_if_due();
+
+	REQUIRE(outcome.has_value());
+	REQUIRE_FALSE(outcome->succeeded);
+	REQUIRE_FALSE(outcome->retryable);
+	REQUIRE(fixture.token_manager.state() == authentication_state::failed);
+	REQUIRE_FALSE(fixture.token_manager.usable_access_token().has_value());
+	REQUIRE_FALSE(fixture.token_manager.usable_id_token().has_value());
+	REQUIRE(fixture.token_manager.time_until_refresh_due() == std::chrono::seconds{0});
+	REQUIRE(fixture.token_manager.describe_for_log().find("refresh_token=<absent>") !=
+		std::string::npos);
+
+	// Nothing more is attempted on its own.
+	fixture.clock.advance(refresh_retry_delay);
+
+	REQUIRE_FALSE(fixture.token_manager.refresh_if_due().has_value());
+	REQUIRE(fixture.token_endpoint.received_requests.size() == 3);
+}
+
+TEST_CASE("a refresh requested after expired_token does not wait for the retry time",
+	"[auth][token_manager]")
+{
+	// Requirement 17.6: the Transport Client calls refresh_access_token directly when the
+	// server rejects a handshake on an expired token. That request is a reason to try now,
+	// so a pending retry time does not hold it back.
+	authentication_fixture fixture;
+
+	token_endpoint_response unreachable;
+
+	unreachable.transport_succeeded = false;
+
+	fixture.token_endpoint.scripted_responses.push_back(successful_token_response(3600));
+	fixture.token_endpoint.scripted_responses.push_back(unreachable);
+	fixture.token_endpoint.scripted_responses.push_back(
+		successful_token_response(3600, example_rotated_access_token, nullptr));
+
+	sign_in(fixture.token_manager, fixture.login_page);
+
+	// The scheduled attempt fails five seconds before expiry, so the retry time falls after it.
+	fixture.clock.advance(std::chrono::seconds{3595});
+
+	REQUIRE_FALSE(fixture.token_manager.refresh_if_due()->succeeded);
+
+	fixture.clock.advance(std::chrono::seconds{10});
+
+	REQUIRE_FALSE(fixture.token_manager.has_usable_access_token());
+	REQUIRE_FALSE(fixture.token_manager.refresh_due());
+	REQUIRE(fixture.token_manager.time_until_refresh_due() == std::chrono::seconds{20});
+
+	const operation_outcome requested = fixture.token_manager.refresh_access_token();
+
+	REQUIRE(requested.succeeded);
+	REQUIRE(fixture.token_endpoint.received_requests.size() == 3);
 	REQUIRE(fixture.token_manager.usable_access_token()->reveal() ==
 		std::string{example_rotated_access_token});
 }

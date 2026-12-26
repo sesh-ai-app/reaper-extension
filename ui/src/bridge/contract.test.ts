@@ -1,8 +1,8 @@
 /**
  * The test that makes the bridge contract a contract.
  *
- * `src/ui/ui_host.h` declares the ten message names, their direction, the schema each
- * payload answers to, the `view:` namespace, and the camelCase rule. `contract.ts`
+ * `src/ui/ui_host.h` declares the twelve message names, their direction, the schema each
+ * payload answers to, the `view:` and `panel:` namespaces, and the camelCase rule. `contract.ts`
  * restates all of it for a toolchain that cannot read a C++ header. Nothing links the two
  * at build time — different compilers, no shared artefact — so a rename on one side is not
  * a build failure on either. It is a panel that quietly stops showing one thing.
@@ -11,7 +11,7 @@
  * live in `ui_host.h` rather than in `cef_browser_host.h`, which needs a CEF distribution
  * and which no suite compiles: a contract nothing can assert is the contract that drifts.
  *
- * **Validates: Requirements 15.2, 15.4**
+ * **Validates: Requirements 15.2, 15.4, 30.1, 30.4**
  */
 
 import { existsSync, readFileSync } from 'node:fs';
@@ -26,6 +26,8 @@ import {
 	bridgeMessageSchemaPathFor,
 	bridgeMessagesFromJavaScript,
 	bridgeMessagesToJavaScript,
+	panelBridgeMessageNamespace,
+	panelSignInBridgeMessageName,
 	vendoredSchemaProtocolVersion,
 	viewBridgeMessageNamespace,
 } from './contract';
@@ -127,24 +129,27 @@ describe('the bridge contract agrees with ui_host.h', () => {
 		expect(headerConstants.size).toBeGreaterThanOrEqual(12);
 	});
 
-	it('names the same ten bridge messages, in the same order', () => {
+	it('names the same twelve bridge messages, in the same order', () => {
 		const headerNames = parseNameArray(uiHostHeader, 'all_bridge_message_names').map(valueOf);
 
+		expect(headerNames).toHaveLength(12);
 		expect(headerNames).toStrictEqual([...allBridgeMessageNames]);
 	});
 
-	it('sends the same seven messages to JavaScript', () => {
+	it('sends the same eight messages to JavaScript', () => {
 		const headerNames = parseNameArray(uiHostHeader, 'bridge_messages_to_javascript').map(valueOf);
 
+		expect(headerNames).toHaveLength(8);
 		expect(headerNames).toStrictEqual([...bridgeMessagesToJavaScript]);
 	});
 
-	it('receives the same three messages from JavaScript', () => {
+	it('receives the same four messages from JavaScript', () => {
 		const headerNames = parseNameArray(
 			uiHostHeader,
 			'bridge_messages_from_javascript',
 		).map(valueOf);
 
+		expect(headerNames).toHaveLength(4);
 		expect(headerNames).toStrictEqual([...bridgeMessagesFromJavaScript]);
 	});
 
@@ -170,8 +175,9 @@ describe('the bridge contract agrees with ui_host.h', () => {
 		}
 	});
 
-	it('agrees on the view namespace and the field naming convention', () => {
+	it('agrees on the view and panel namespaces and the field naming convention', () => {
 		expect(viewBridgeMessageNamespace).toBe(valueOf('view_bridge_message_namespace'));
+		expect(panelBridgeMessageNamespace).toBe(valueOf('panel_bridge_message_namespace'));
 		expect(bridgeFieldNamingConvention).toBe(valueOf('bridge_field_naming_convention'));
 	});
 });
@@ -194,7 +200,7 @@ describe('the bridge contract agrees with the vendored schema bundle', () => {
 		const { protocolVersion } = (manifest as { protocolVersion?: unknown });
 
 		// A regenerated bundle may have moved a field these types name. Failing here is the
-		// prompt to re-read the six view model schemas, not a formality.
+		// prompt to re-read the bridge-messages/ schemas, not a formality.
 		expect(protocolVersion).toBe(vendoredSchemaProtocolVersion);
 	});
 
@@ -218,21 +224,37 @@ describe('the bridge contract agrees with the vendored schema bundle', () => {
 		expect(fieldNames).not.toContain('risk_level');
 	});
 
-	it('has no snake_case field name anywhere in the view model schemas', () => {
+	it('describes the panel sign-in request as the empty object the sender sends', () => {
+		// `sendPanelSignIn` hard-codes `{}`. That is correct only while the schema declares
+		// no properties and refuses undeclared ones, so a regenerated schema that grew a
+		// field fails here rather than at the C++ validator (requirement 30.7).
+		const schema = JSON.parse(readFileSync(
+			`${schemaBundlePath}${bridgeMessageSchemaPathFor(panelSignInBridgeMessageName)}`,
+			'utf8',
+		)) as { type?: unknown; properties?: unknown; additionalProperties?: unknown };
+
+		expect(schema.type).toBe('object');
+		expect(schema.properties).toBeUndefined();
+		expect(schema.additionalProperties).toBe(false);
+	});
+
+	it('has no snake_case field name anywhere in the bridge-messages schemas', () => {
 		// The camelCase rule, asserted over the bundle rather than per schema, so a
-		// regenerated view model that arrived snake_case is caught here.
-		const viewModelSchemaPaths = allBridgeMessageNames
+		// regenerated view model that arrived snake_case is caught here. Seven view models
+		// and the one panel request.
+		const bridgeMessageSchemaPaths = allBridgeMessageNames
 			.map((messageName) => bridgeMessageSchemaPathFor(messageName))
 			.filter((schemaPath) => schemaPath.startsWith('bridge-messages/'));
 
-		expect(viewModelSchemaPaths).toHaveLength(6);
+		expect(bridgeMessageSchemaPaths).toHaveLength(8);
 
-		for (const schemaPath of viewModelSchemaPaths) {
+		for (const schemaPath of bridgeMessageSchemaPaths) {
 			const schema: unknown = JSON.parse(
 				readFileSync(`${schemaBundlePath}${schemaPath}`, 'utf8'),
 			);
+			// The panel request declares no properties at all, which has no field to check.
 			const fieldNames = Object.keys(
-				(schema as { properties: Record<string, unknown> }).properties,
+				(schema as { properties?: Record<string, unknown> }).properties ?? {},
 			);
 
 			for (const fieldName of fieldNames) {

@@ -175,10 +175,15 @@ describe('the send path refuses anything outside its half of the contract', () =
 					);
 
 					if ((bridgeMessagesFromJavaScript as readonly string[]).includes(messageName)) {
-						// A prompt payload is not a decision payload, so the only outbound name
-						// this generated payload is valid for is one of the two confirmations.
-						expect(['sent', 'empty_prompt_text', 'decision_contradicts_message_name'])
-							.toContain(outcome.disposition);
+						// A prompt payload is not a decision payload, and a panel sign-in carries
+						// `{}`, so the only outbound name this generated payload is valid for is
+						// one of the two confirmations.
+						expect([
+							'sent',
+							'empty_prompt_text',
+							'decision_contradicts_message_name',
+							'unexpected_payload_property',
+						]).toContain(outcome.disposition);
 
 						return;
 					}

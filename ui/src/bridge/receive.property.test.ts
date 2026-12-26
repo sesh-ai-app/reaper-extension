@@ -54,8 +54,8 @@ function recordingHandlers(received: { messageName: string; payload: unknown }[]
 describe('a valid payload round-trips across the bridge unchanged', () => {
 	it('hands the handler exactly what was serialized, for every inbound name', () => {
 		// One assertion per name rather than a name drawn alongside its payload: each name
-		// gets its own full run of cases, so a shape that only breaks for one of the six view
-		// models is not diluted by the other nine names' runs.
+		// gets its own full run of cases, so a shape that only breaks for one of the seven view
+		// models is not diluted by the other eleven names' runs.
 		for (const messageName of bridgeMessagesToJavaScript) {
 			fc.assert(
 				fc.property(payloadArbitraryForBridgeMessage[messageName], (payload) => {
@@ -89,7 +89,7 @@ describe('every name in the contract is handled', () => {
 
 				const outcome = receive(messageName, JSON.stringify(payload));
 
-				// The three outbound names are refused as `wrong_direction` rather than
+				// The four outbound names are refused as `wrong_direction` rather than
 				// delivered, which is the point of keeping the direction arrays: a prompt
 				// arriving from C++ is not a message with a missing handler, it is a message
 				// that should not exist.

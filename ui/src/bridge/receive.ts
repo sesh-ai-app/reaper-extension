@@ -49,7 +49,7 @@ export type BridgeMessageHandlers = {
 /** Parsed and handed to a handler, which returned, or one of the seven ways it did not. */
 export type BridgeReceiveDisposition = 'delivered'
 
-	/** Not one of the ten names. The C++ side is ahead of this bundle. */
+	/** Not one of the twelve names. The C++ side is ahead of this bundle. */
 	| 'unknown_message_name'
 
 	/** A real name, travelling the wrong way — an outbound message echoed back. */
@@ -164,7 +164,7 @@ export function createBridgeReceiveDispatcher(
 
 			return report(
 				'unknown_message_name',
-				'not one of the ten names in the bridge contract — the extension may be ahead of this UI bundle',
+				'not one of the twelve names in the bridge contract — the extension may be ahead of this UI bundle',
 			);
 		}
 

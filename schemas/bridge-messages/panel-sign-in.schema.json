@@ -1,0 +1,9 @@
+{
+	"$schema": "http://json-schema.org/draft-07/schema#",
+	"$id": "https://schemas.sesh-ai.app/bridge-messages/panel-sign-in.schema.json",
+	"title": "Panel Sign-in Request",
+	"description": "Payload of the panel:sign_in bridge message: the producer pressed the sign-in button, sent from JavaScript to C++ (Requirement 30.1). The first message from JavaScript that is not a protocol payload, so nothing about it goes to the server. The payload is an empty object because the UI Host refuses an empty payload and there is nothing to say. Whether it starts a sign-in depends on the current sign-in state, which the main thread and the Network Worker check; a payload that fails this schema is discarded and logged (Requirement 30.7).",
+	"type": "object",
+	"additionalProperties": false,
+	"$comment": "No properties are declared, so additionalProperties false makes {} the only object that passes. The panel: namespace is not among the envelope types envelope.schema.json enumerates, so the Envelope Codec refuses this message if it is ever pushed onto the outbound queue (Requirement 30.4)."
+}

@@ -112,20 +112,150 @@
 
 #include <transport/transport_client.h>
 #include <transport/platform_trust_roots.h>
+#include <transport/socket_message_conversion.h>
 
 #ifndef SIO_TLS
 #error "The Sesh AI extension requires socket.io-client-cpp built with SIO_TLS. Without it the client rewrites every URL to ws:// and requirement 26.3 (TLS on every outbound connection) cannot hold. See DEPENDENCIES.md."
 #endif
 
+#include <nlohmann/json.hpp>
 #include <sio_client.h>
 #include <sio_message.h>
 #include <sio_socket.h>
 
+#include <cstdint>
 #include <map>
 #include <string>
+#include <string_view>
 #include <utility>
+#include <vector>
 
 namespace sesh_ai::transport {
+
+	namespace {
+
+		// `sio::message` as the minimal message interface that
+		// transport/socket_message_conversion.h is written over. The readers forward to
+		// the library's getters and are reached only for the kind `kind_of` named, so
+		// none of the base class's `assert(false)` getters is called. Every flag the
+		// pinned commit defines is mapped, and anything else is `unrecognised` and
+		// refused.
+		struct SioMessageAdapter {
+			using message_pointer = sio::message::ptr;
+
+			static SocketMessageKind kind_of(const message_pointer& message)
+			{
+				switch (message->get_flag()) {
+					case sio::message::flag_null:
+						return SocketMessageKind::null;
+					case sio::message::flag_boolean:
+						return SocketMessageKind::boolean;
+					case sio::message::flag_integer:
+						return SocketMessageKind::integer;
+					case sio::message::flag_double:
+						return SocketMessageKind::floating_point;
+					case sio::message::flag_string:
+						return SocketMessageKind::string;
+					case sio::message::flag_binary:
+						return SocketMessageKind::binary;
+					case sio::message::flag_array:
+						return SocketMessageKind::array;
+					case sio::message::flag_object:
+						return SocketMessageKind::object;
+				}
+
+				return SocketMessageKind::unrecognised;
+			}
+
+			static bool boolean_value(const message_pointer& message)
+			{
+				return message->get_bool();
+			}
+
+			static std::int64_t integer_value(const message_pointer& message)
+			{
+				return message->get_int();
+			}
+
+			static double floating_point_value(const message_pointer& message)
+			{
+				return message->get_double();
+			}
+
+			static const std::string& string_value(const message_pointer& message)
+			{
+				return message->get_string();
+			}
+
+			// Through a const reference, so the const overloads are the ones called.
+			static const std::vector<message_pointer>& array_elements(const message_pointer& message)
+			{
+				const sio::message& read_only_message = *message;
+				return read_only_message.get_vector();
+			}
+
+			static const std::map<std::string, message_pointer>& object_members(
+				const message_pointer& message
+			)
+			{
+				const sio::message& read_only_message = *message;
+				return read_only_message.get_map();
+			}
+
+			static message_pointer make_null()
+			{
+				return sio::null_message::create();
+			}
+
+			static message_pointer make_boolean(const bool value)
+			{
+				return sio::bool_message::create(value);
+			}
+
+			static message_pointer make_integer(const std::int64_t value)
+			{
+				return sio::int_message::create(value);
+			}
+
+			static message_pointer make_floating_point(const double value)
+			{
+				return sio::double_message::create(value);
+			}
+
+			static message_pointer make_string(std::string value)
+			{
+				return sio::string_message::create(std::move(value));
+			}
+
+			static message_pointer make_array(std::vector<message_pointer> elements)
+			{
+				message_pointer array = sio::array_message::create();
+				array->get_vector() = std::move(elements);
+				return array;
+			}
+
+			static message_pointer make_object(std::map<std::string, message_pointer> members)
+			{
+				message_pointer object = sio::object_message::create();
+				object->get_map() = std::move(members);
+				return object;
+			}
+		};
+
+	}
+
+	// The conversion's production types, instantiated here so that a library or JSON
+	// change that breaks the adapter fails this build now, rather than at task 40.2's
+	// first use of it. envelope_codec.cpp's explicit instantiations do the same for the
+	// codec.
+	template SocketMessageToTextOutcome
+		convert_socket_message_to_json_text<nlohmann::json, SioMessageAdapter>(
+			const sio::message::ptr&
+		) noexcept;
+	template TextToSocketMessageOutcome<sio::message::ptr>
+		convert_json_text_to_socket_message<nlohmann::json, SioMessageAdapter>(
+			std::string_view
+		) noexcept;
 
 	namespace {
 

@@ -1296,7 +1296,7 @@ TEST_CASE("the vendored bundle compiles, and every selectable schema is in it", 
 	}
 
 	// Loading is the precondition for Properties 12 and 13 and a claim in its own
-	// right: all 65 files parse and compile as draft-07 schemas, and none of the 309
+	// right: all 67 files parse and compile as draft-07 schemas, and none of the 309
 	// references in them points outside its own file — which is what makes the
 	// per-file loader in `schema_validator.cpp` correct.
 	const SchemaBundleLoadOutcome& load_outcome = bundle_fixture().load_outcome;

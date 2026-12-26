@@ -2,7 +2,7 @@
  * Property tests for the bridge contract's classification functions — the TypeScript half
  * of the invariants `ui_host.h` holds with `static_assert`.
  *
- * **Validates: Requirements 15.2, 15.4**
+ * **Validates: Requirements 15.2, 15.4, 30.4**
  */
 
 import fc from 'fast-check';
@@ -15,8 +15,10 @@ import {
 	bridgeMessagesFromJavaScript,
 	bridgeMessagesToJavaScript,
 	isBridgeMessageName,
+	isPanelRequestBridgeMessage,
 	isViewModelBridgeMessage,
 	namesAnEnvelopeNamespace,
+	panelBridgeMessageNamespace,
 	viewBridgeMessageNamespace,
 } from './contract';
 import { unknownBridgeMessageNameArbitrary } from './payload-arbitraries.fixture';
@@ -24,7 +26,7 @@ import { unknownBridgeMessageNameArbitrary } from './payload-arbitraries.fixture
 const bridgeMessageNameArbitrary = fc.constantFrom(...allBridgeMessageNames);
 
 describe('every bridge message name belongs to exactly one direction', () => {
-	it('places each of the ten in one of the two sets', () => {
+	it('places each of the twelve in one of the two sets', () => {
 		fc.assert(
 			fc.property(bridgeMessageNameArbitrary, (messageName) => {
 				const inToJavaScript = (bridgeMessagesToJavaScript as readonly string[])
@@ -69,15 +71,44 @@ describe('the view namespace splits the contract the way the schemas do', () => 
 		);
 	});
 
-	it('is a view model exactly when the payload is described under bridge-messages/', () => {
+	it('is a panel request exactly when the name carries the panel namespace', () => {
+		fc.assert(
+			fc.property(bridgeMessageNameArbitrary, (messageName) => {
+				expect(isPanelRequestBridgeMessage(messageName))
+					.toBe(messageName.startsWith(panelBridgeMessageNamespace));
+				// The two extension-owned namespaces never overlap.
+				expect(isPanelRequestBridgeMessage(messageName)
+					&& isViewModelBridgeMessage(messageName)).toBe(false);
+			}),
+		);
+	});
+
+	it('is described under bridge-messages/ exactly when a view model or panel request', () => {
+		// Both kinds are the extension's own shapes rather than the protocol's, so both are
+		// described by `bridge-messages/*.schema.json`; only the verbatim protocol payloads
+		// point into `messages/`.
 		fc.assert(
 			fc.property(bridgeMessageNameArbitrary, (messageName) => {
 				const schemaPath = bridgeMessageSchemaPathFor(messageName);
+				const extensionOwned = isViewModelBridgeMessage(messageName)
+					|| isPanelRequestBridgeMessage(messageName);
 
-				expect(schemaPath.startsWith('bridge-messages/'))
-					.toBe(isViewModelBridgeMessage(messageName));
-				expect(schemaPath.startsWith('messages/'))
-					.toBe(!isViewModelBridgeMessage(messageName));
+				expect(schemaPath.startsWith('bridge-messages/')).toBe(extensionOwned);
+				expect(schemaPath.startsWith('messages/')).toBe(!extensionOwned);
+			}),
+		);
+	});
+
+	it('sends every view model to JavaScript and every panel request from it', () => {
+		fc.assert(
+			fc.property(bridgeMessageNameArbitrary, (messageName) => {
+				if (isViewModelBridgeMessage(messageName)) {
+					expect(bridgeMessageDirectionFor(messageName)).toBe('toJavaScript');
+				}
+
+				if (isPanelRequestBridgeMessage(messageName)) {
+					expect(bridgeMessageDirectionFor(messageName)).toBe('fromJavaScript');
+				}
 			}),
 		);
 	});
@@ -96,12 +127,32 @@ describe('the view namespace splits the contract the way the schemas do', () => 
 		);
 	});
 
+	it('never lets a panel request name read as an envelope type', () => {
+		// The panel assertion (requirement 30.4): `panel:sign_in` travels from JavaScript,
+		// the direction verbatim payloads take onto the outbound queue, so if it were ever
+		// pushed there the envelope schema must refuse its type. Any member of the
+		// namespace, not just the one name, so a second panel request cannot slip through.
+		fc.assert(
+			fc.property(fc.string({ minLength: 1, maxLength: 32 }), (member) => {
+				expect(namesAnEnvelopeNamespace(`${panelBridgeMessageNamespace}${member}`))
+					.toBe(false);
+			}),
+		);
+
+		for (const messageName of allBridgeMessageNames) {
+			if (isPanelRequestBridgeMessage(messageName)) {
+				expect(namesAnEnvelopeNamespace(messageName)).toBe(false);
+			}
+		}
+	});
+
 	it('keeps every verbatim name a real envelope type', () => {
 		// The second assertion, the other way round: forwarding a payload untouched is only
 		// correct when the bridge message name *is* the envelope type.
 		fc.assert(
 			fc.property(bridgeMessageNameArbitrary, (messageName) => {
-				if (!isViewModelBridgeMessage(messageName)) {
+				if (!isViewModelBridgeMessage(messageName)
+					&& !isPanelRequestBridgeMessage(messageName)) {
 					expect(namesAnEnvelopeNamespace(messageName)).toBe(true);
 				}
 			}),
@@ -124,5 +175,7 @@ describe('the view namespace splits the contract the way the schemas do', () => 
 	it('does not call the bare namespace a view model', () => {
 		expect(isViewModelBridgeMessage(viewBridgeMessageNamespace)).toBe(false);
 		expect(isViewModelBridgeMessage('')).toBe(false);
+		expect(isPanelRequestBridgeMessage(panelBridgeMessageNamespace)).toBe(false);
+		expect(isPanelRequestBridgeMessage('')).toBe(false);
 	});
 });

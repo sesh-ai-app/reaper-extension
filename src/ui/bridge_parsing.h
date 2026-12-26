@@ -1,7 +1,7 @@
 // The parser that turns one message from the renderer into the verbatim protocol
 // payload it claims to be (ADR 0022, requirements 5.1, 5.2, 13.2, 13.3, 15.2, 15.4).
 //
-// `ui/bridge_serialisation.h` is the outbound half of the bridge contract: six view
+// `ui/bridge_serialisation.h` is the outbound half of the bridge contract: the view
 // models, each written into the camelCase JSON `bridge-messages/*.schema.json`
 // describes. This is the inbound half, and the asymmetry between them is the whole
 // reason it is a separate header.
@@ -17,7 +17,7 @@
 // ---------------------------------------------------------------------------
 // Three inbound names, two schemas, and one agreement that has to be checked
 //
-// `ui_host.h` declares which direction each of the ten names travels and which schema
+// `ui_host.h` declares which direction each of the twelve names travels and which schema
 // each payload answers to. Nothing here restates either — `bridge_message_direction_for`
 // and `bridge_message_schema_path_for` are read, the same rule the serialisers follow.
 //
@@ -65,6 +65,12 @@
 // bridge pointed the wrong way round. It is refused on the direction `ui_host.h`
 // declares, and the refusal is reported as such rather than as a malformed payload,
 // because the two are different faults with different fixes.
+//
+// **It does not read the panel request.** `panel:sign_in` also arrives from JavaScript,
+// but it is not a protocol payload and never goes onto the outbound queue. The main
+// thread validates it against `bridge-messages/panel-sign-in.schema.json` and gates it
+// on the sign-in state (requirement 30.7). Handed to `read_inbound_bridge_message`, it
+// would be read as a prompt and refused for lacking `promptText`.
 
 #ifndef SESH_AI_UI_BRIDGE_PARSING_H
 #define SESH_AI_UI_BRIDGE_PARSING_H
@@ -416,7 +422,7 @@ namespace sesh_ai::ui {
 	);
 
 	// The one verbatim payload that goes the other way, held to its direction for the
-	// same reason `bridge_serialisation.h` holds the six view models to theirs.
+	// same reason `bridge_serialisation.h` holds the view models to theirs.
 	static_assert(
 		bridge_message_direction_for(script_download_bridge_message_name)
 			== BridgeMessageDirection::to_javascript,

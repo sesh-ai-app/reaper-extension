@@ -5,21 +5,24 @@
 // never meet, so a name that drifts on one side produces no error on either — the panel
 // just stops showing one thing, silently. There is no type system spanning the two.
 //
-// What *can* be held here is the C++ half of the contract: that the set is the ten
+// What *can* be held here is the C++ half of the contract: that the set is the twelve
 // names design.md declares, that each travels in exactly one direction, that every
-// payload names a schema the vendored bundle actually carries, and that the two
+// payload names a schema the vendored bundle actually carries, and that the three
 // categories stay on their own sides of the envelope namespace. The TypeScript side is
 // checked against the same generated bundle, which is what makes these two independent
 // readings of one artefact rather than two copies of a string.
 //
 // Most of it is `STATIC_REQUIRE`, because the whole set is `constexpr` and a contract
-// that can be checked at compile time should not wait for a test run. The one case that
-// touches the filesystem reads `MANIFEST.json` the way
-// `transport/schema_validator_test.cpp` does — by text, with no JSON library, because
-// this suite has to run on a machine with none installed.
+// that can be checked at compile time should not wait for a test run. The manifest case
+// reads `MANIFEST.json` the way `transport/schema_validator_test.cpp` does — by text,
+// with no JSON library, because this suite has to run on a machine with none installed.
+// The last case is the exception: it drives the real Envelope Codec against the real
+// `envelope.schema.json` to show a `panel:sign_in` cannot be sent (requirement 30.4),
+// and it skips where the JSON dependencies are absent.
 
 #include <filesystem>
 #include <fstream>
+#include <optional>
 #include <set>
 #include <string>
 #include <string_view>
@@ -27,6 +30,25 @@
 #include <catch2/catch_test_macros.hpp>
 
 #include <ui/ui_host.h>
+
+// The two headers the real validator needs, gated the way
+// `transport/schema_validation_property_test.cpp` gates them. That file compiles
+// `BundledSchemaValidator`'s definitions into the suite and this one links against
+// them, so the codec case below compiles in exactly the builds where those symbols
+// exist.
+#if __has_include(<nlohmann/json.hpp>) && __has_include(<nlohmann/json-schema.hpp>)
+	#define SESH_AI_TESTS_HAVE_REAL_SCHEMA_VALIDATION 1
+#else
+	#define SESH_AI_TESTS_HAVE_REAL_SCHEMA_VALIDATION 0
+#endif
+
+#if SESH_AI_TESTS_HAVE_REAL_SCHEMA_VALIDATION
+	#include <nlohmann/json.hpp>
+
+	#include <transport/envelope.h>
+	#include <transport/envelope_codec.h>
+	#include <transport/schema_validator.h>
+#endif
 
 using sesh_ai::ui::BridgeMessageDirection;
 using sesh_ai::ui::agent_response_bridge_message_name;
@@ -41,10 +63,14 @@ using sesh_ai::ui::confirmation_rejection_bridge_message_name;
 using sesh_ai::ui::confirmation_resolution_bridge_message_name;
 using sesh_ai::ui::connection_state_bridge_message_name;
 using sesh_ai::ui::is_bridge_message_name;
+using sesh_ai::ui::is_panel_request_bridge_message;
 using sesh_ai::ui::is_view_model_bridge_message;
+using sesh_ai::ui::panel_bridge_message_namespace;
+using sesh_ai::ui::panel_sign_in_bridge_message_name;
 using sesh_ai::ui::pending_confirmation_bridge_message_name;
 using sesh_ai::ui::producer_prompt_bridge_message_name;
 using sesh_ai::ui::script_download_bridge_message_name;
+using sesh_ai::ui::sign_in_state_bridge_message_name;
 using sesh_ai::ui::stream_error_bridge_message_name;
 using sesh_ai::ui::stream_ingest_bridge_message_name;
 using sesh_ai::ui::view_bridge_message_namespace;
@@ -111,16 +137,16 @@ namespace {
 
 }
 
-TEST_CASE("the bridge carries exactly the ten declared messages", "[ui][bridge]")
+TEST_CASE("the bridge carries exactly the twelve declared messages", "[ui][bridge]")
 {
 	// The number is the assertion. A name added to one direction's array and forgotten
 	// in `all_bridge_message_names` is caught by the static assertion in the header;
 	// this catches the opposite, which is a name declared as a constant and wired into
 	// no direction at all — reachable from C++, unknown to the classifier, and so
 	// unroutable by the UI.
-	STATIC_REQUIRE(all_bridge_message_names.size() == 10);
-	STATIC_REQUIRE(bridge_messages_to_javascript.size() == 7);
-	STATIC_REQUIRE(bridge_messages_from_javascript.size() == 3);
+	STATIC_REQUIRE(all_bridge_message_names.size() == 12);
+	STATIC_REQUIRE(bridge_messages_to_javascript.size() == 8);
+	STATIC_REQUIRE(bridge_messages_from_javascript.size() == 4);
 
 	SECTION("every declared name is in the set")
 	{
@@ -134,6 +160,8 @@ TEST_CASE("the bridge carries exactly the ten declared messages", "[ui][bridge]"
 		STATIC_REQUIRE(is_bridge_message_name(stream_ingest_bridge_message_name));
 		STATIC_REQUIRE(is_bridge_message_name(stream_error_bridge_message_name));
 		STATIC_REQUIRE(is_bridge_message_name(connection_state_bridge_message_name));
+		STATIC_REQUIRE(is_bridge_message_name(sign_in_state_bridge_message_name));
+		STATIC_REQUIRE(is_bridge_message_name(panel_sign_in_bridge_message_name));
 	}
 
 	SECTION("a plausible near-miss is not")
@@ -146,6 +174,9 @@ TEST_CASE("the bridge carries exactly the ten declared messages", "[ui][bridge]"
 		STATIC_REQUIRE(!is_bridge_message_name("state:project_context"));
 		STATIC_REQUIRE(!is_bridge_message_name("session:state"));
 		STATIC_REQUIRE(!is_bridge_message_name("request:prompt"));
+		STATIC_REQUIRE(!is_bridge_message_name("view:sign_in_status"));
+		STATIC_REQUIRE(!is_bridge_message_name("panel:signin"));
+		STATIC_REQUIRE(!is_bridge_message_name("request:sign_in"));
 		STATIC_REQUIRE(!is_bridge_message_name("view:"));
 		STATIC_REQUIRE(!is_bridge_message_name(""));
 	}
@@ -155,7 +186,7 @@ TEST_CASE("each bridge message travels in exactly one direction", "[ui][bridge]"
 {
 	SECTION("published to JavaScript")
 	{
-		// The seven the C++ side produces. `script:download` is here and not in the
+		// The eight the C++ side produces. `script:download` is here and not in the
 		// other array even though the UI acts on it, because requirement 5.7 routes it
 		// inbound from the server and the bridge only ever carries it one way.
 		for (const std::string_view& message_name : bridge_messages_to_javascript) {
@@ -168,9 +199,10 @@ TEST_CASE("each bridge message travels in exactly one direction", "[ui][bridge]"
 
 	SECTION("received from JavaScript")
 	{
-		// The three the producer originates. All three are protocol payloads carried
+		// The four the producer originates. Three are protocol payloads carried
 		// verbatim: the UI builds the shape `messages/*.schema.json` already describes,
-		// so the C++ side queues it rather than re-assembling it.
+		// so the C++ side queues it rather than re-assembling it. The fourth is
+		// `panel:sign_in`, which asks the extension itself and never reaches the server.
 		for (const std::string_view& message_name : bridge_messages_from_javascript) {
 			const auto direction = bridge_message_direction_for(message_name);
 
@@ -202,7 +234,7 @@ TEST_CASE("the view model half is exactly the view: namespace", "[ui][bridge]")
 {
 	STATIC_REQUIRE(view_bridge_message_namespace == "view:");
 
-	SECTION("the six view models carry it")
+	SECTION("the seven view models carry it")
 	{
 		STATIC_REQUIRE(is_view_model_bridge_message(pending_confirmation_bridge_message_name));
 		STATIC_REQUIRE(is_view_model_bridge_message(confirmation_resolution_bridge_message_name));
@@ -210,6 +242,7 @@ TEST_CASE("the view model half is exactly the view: namespace", "[ui][bridge]")
 		STATIC_REQUIRE(is_view_model_bridge_message(stream_ingest_bridge_message_name));
 		STATIC_REQUIRE(is_view_model_bridge_message(stream_error_bridge_message_name));
 		STATIC_REQUIRE(is_view_model_bridge_message(connection_state_bridge_message_name));
+		STATIC_REQUIRE(is_view_model_bridge_message(sign_in_state_bridge_message_name));
 	}
 
 	SECTION("the four verbatim payloads do not")
@@ -222,6 +255,11 @@ TEST_CASE("the view model half is exactly the view: namespace", "[ui][bridge]")
 		STATIC_REQUIRE(!is_view_model_bridge_message(confirmation_rejection_bridge_message_name));
 	}
 
+	SECTION("the panel request does not")
+	{
+		STATIC_REQUIRE(!is_view_model_bridge_message(panel_sign_in_bridge_message_name));
+	}
+
 	SECTION("a bare namespace is not a view model")
 	{
 		STATIC_REQUIRE(!is_view_model_bridge_message("view:"));
@@ -229,18 +267,55 @@ TEST_CASE("the view model half is exactly the view: namespace", "[ui][bridge]")
 		STATIC_REQUIRE(!is_view_model_bridge_message(""));
 	}
 
-	SECTION("the two categories partition the set")
+	SECTION("the three categories partition the set")
 	{
 		std::size_t view_model_count = 0;
+		std::size_t panel_request_count = 0;
 
 		for (const std::string_view& message_name : all_bridge_message_names) {
+			CHECK_FALSE((
+				is_view_model_bridge_message(message_name)
+					&& is_panel_request_bridge_message(message_name)
+			));
+
 			if (is_view_model_bridge_message(message_name)) {
 				++view_model_count;
 			}
+
+			if (is_panel_request_bridge_message(message_name)) {
+				++panel_request_count;
+			}
 		}
 
-		CHECK(view_model_count == 6);
+		CHECK(view_model_count == 7);
+		CHECK(panel_request_count == 1);
+		CHECK(all_bridge_message_names.size() - view_model_count - panel_request_count == 4);
 	}
+}
+
+TEST_CASE("the panel request half is exactly the panel: namespace", "[ui][bridge]")
+{
+	STATIC_REQUIRE(panel_bridge_message_namespace == "panel:");
+	STATIC_REQUIRE(is_panel_request_bridge_message(panel_sign_in_bridge_message_name));
+
+	// It travels from JavaScript, the direction the verbatim payloads travel on their
+	// way onto the outbound queue, which is why its namespace is what keeps it off the
+	// wire (requirement 30.4).
+	STATIC_REQUIRE(
+		bridge_message_direction_for(panel_sign_in_bridge_message_name)
+			== BridgeMessageDirection::from_javascript
+	);
+
+	// And the sign-in view model goes the other way.
+	STATIC_REQUIRE(
+		bridge_message_direction_for(sign_in_state_bridge_message_name)
+			== BridgeMessageDirection::to_javascript
+	);
+
+	STATIC_REQUIRE(!is_panel_request_bridge_message("panel:"));
+	STATIC_REQUIRE(!is_panel_request_bridge_message("panel"));
+	STATIC_REQUIRE(!is_panel_request_bridge_message(""));
+	STATIC_REQUIRE(!is_panel_request_bridge_message(sign_in_state_bridge_message_name));
 }
 
 TEST_CASE("the two confirmation decisions share one schema", "[ui][bridge]")
@@ -260,7 +335,7 @@ TEST_CASE("the two confirmation decisions share one schema", "[ui][bridge]")
 	);
 }
 
-TEST_CASE("the verbatim half names messages/ schemas and the view half names bridge-messages/", "[ui][bridge]")
+TEST_CASE("the verbatim half names messages/ schemas and the rest names bridge-messages/", "[ui][bridge]")
 {
 	for (const std::string_view& message_name : all_bridge_message_names) {
 		const std::string_view schema_path = bridge_message_schema_path_for(message_name);
@@ -268,11 +343,12 @@ TEST_CASE("the verbatim half names messages/ schemas and the view half names bri
 		REQUIRE_FALSE(schema_path.empty());
 
 		// The directory is the category, which is what makes the split visible in the
-		// bundle rather than only in a design document. A view model under `messages/`
-		// would be a protocol payload the server does not send; a verbatim payload under
-		// `bridge-messages/` would be a second, drifting copy of a schema the server
-		// already validates against.
-		if (is_view_model_bridge_message(message_name)) {
+		// bundle rather than only in a design document. A view model or panel request
+		// under `messages/` would be a protocol payload the server neither sends nor
+		// accepts; a verbatim payload under `bridge-messages/` would be a second,
+		// drifting copy of a schema the server already validates against.
+		if (is_view_model_bridge_message(message_name)
+			|| is_panel_request_bridge_message(message_name)) {
 			CHECK(schema_path.substr(0, 16) == "bridge-messages/");
 		} else {
 			CHECK(schema_path.substr(0, 9) == "messages/");
@@ -328,4 +404,79 @@ TEST_CASE("the field naming convention is stated once", "[ui][bridge]")
 	// that could enforce it. It is here so the rule has a name a reviewer and the
 	// TypeScript side can both point at, the same way design.md states it.
 	STATIC_REQUIRE(bridge_field_naming_convention == "camelCase");
+}
+
+TEST_CASE("the Envelope Codec refuses an outbound envelope typed panel:sign_in", "[ui][bridge][schemas][codec]")
+{
+	// Requirement 30.4, checked against the real `envelope.schema.json` rather than a
+	// substituted verdict. A scripted validator would show only that the codec stops
+	// when told to. The claim here is that the bundled wrapper schema's type pattern is
+	// what tells it to, so a `panel:sign_in` pushed onto the outbound queue by mistake
+	// is never sent.
+#if !SESH_AI_TESTS_HAVE_REAL_SCHEMA_VALIDATION
+	SKIP("no JSON dependency in this build");
+#else
+	const std::filesystem::path schema_directory = locate_schema_directory();
+
+	// The manifest as well as the directory, because a relative `__FILE__` resolves
+	// `schemas` against the working directory, which can be a different directory with
+	// the same name.
+	if (schema_directory.empty()
+		|| !std::filesystem::is_regular_file(schema_directory / "MANIFEST.json")) {
+		SKIP("the vendored schema bundle is not reachable from this file's path");
+	}
+
+	sesh_ai::transport::BundledSchemaValidator bundled_validator{schema_directory.string()};
+	const sesh_ai::transport::SchemaBundleLoadOutcome load_outcome = bundled_validator.load();
+
+	REQUIRE(load_outcome.errors.empty());
+	REQUIRE(load_outcome.loaded);
+
+	sesh_ai::transport::BundledPayloadSchemaValidator<nlohmann::json> payload_validator{
+		bundled_validator
+	};
+	sesh_ai::transport::EnvelopeCodec<nlohmann::json> codec{payload_validator};
+
+	SECTION("the panel request is refused at the envelope wrapper")
+	{
+		sesh_ai::transport::OutboundEnvelope panel_request;
+		panel_request.type = std::string{panel_sign_in_bridge_message_name};
+		panel_request.payload = nlohmann::json::object();
+
+		const sesh_ai::transport::OutboundEncodeOutcome outcome =
+			codec.encode_outbound(panel_request);
+
+		CAPTURE(outcome.validation_errors);
+
+		CHECK_FALSE(outcome.accepted);
+		CHECK(outcome.failure_reason
+			== std::optional<sesh_ai::transport::OutboundEncodeFailureReason>{
+				sesh_ai::transport::OutboundEncodeFailureReason::envelope_schema_violation
+			});
+		CHECK_FALSE(outcome.validation_errors.empty());
+
+		// Nothing to send, and no payload schema consulted: the outbound tables bind no
+		// `panel:` type, so the wrapper is the only check that applies, and it refused.
+		CHECK(outcome.message_text.empty());
+		CHECK_FALSE(outcome.payload_validated);
+	}
+
+	SECTION("the same payload under an envelope type is sent, so the type is the reason")
+	{
+		// The negative control. `stream:request_audio` has no bundled payload schema
+		// either, so it reaches the same wrapper check with the same `{}`. If this were
+		// refused too, the case above would prove nothing about the namespace.
+		sesh_ai::transport::OutboundEnvelope stream_request;
+		stream_request.type = "stream:request_audio";
+		stream_request.payload = nlohmann::json::object();
+
+		const sesh_ai::transport::OutboundEncodeOutcome outcome =
+			codec.encode_outbound(stream_request);
+
+		CAPTURE(outcome.validation_errors);
+
+		CHECK(outcome.accepted);
+		CHECK_FALSE(outcome.message_text.empty());
+	}
+#endif
 }
