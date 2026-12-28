@@ -69,9 +69,11 @@
 // refresh per half-life whatever the pool is configured for, and the arithmetic stays
 // correct at the extreme instead of needing a special case.
 //
-// A refresh failure is not the same as an expiry. A network failure leaves the existing
-// token in place and the state `signed_in`, and sets `refresh_at_` to 30 seconds after the
-// failed attempt completed (decision D9), so the Network Worker, which wakes at
+// A refresh failure is not the same as an expiry. A network failure — or an answer of 429
+// or 5xx, which is Cognito unavailable rather than Cognito refusing (see
+// `is_token_endpoint_unavailable_status`) — leaves the existing token in place and the
+// state `signed_in`, and sets `refresh_at_` to 30 seconds after the failed attempt
+// completed (decision D9), so the Network Worker, which wakes at
 // `refresh_at_`, tries again then and the producer notices nothing. Without the delay
 // `refresh_at_` would stay in the past, and a failure that returns in milliseconds — DNS
 // with no network — would become a tight loop of token requests. The delay is measured
@@ -83,7 +85,8 @@
 // `refresh_access_token` directly and does not wait for the retry time, because that
 // request is itself a reason to try now.
 //
-// A refused refresh token is terminal — it cannot be retried into working — so the
+// A refused refresh token (a 4xx, such as `invalid_grant`) is terminal — it cannot be
+// retried into working — so the
 // tokens are cleared and the producer is asked to sign in again, which is the only honest
 // outcome.
 //
@@ -206,7 +209,8 @@ namespace sesh_ai::auth
 		// no sign-in waiting, or a navigation that is not the redirect at all.
 		not_this_sign_in,
 
-		// The token endpoint never answered: DNS, TLS, a timeout, a refused connection.
+		// The token endpoint never answered: DNS, TLS, a timeout, a refused connection. Also
+		// an answer of 429 or 5xx, which is the endpoint unavailable rather than refusing.
 		token_endpoint_unreachable,
 
 		// The token endpoint refused the authorization code, or answered with a response
@@ -336,8 +340,9 @@ namespace sesh_ai::auth
 	struct token_endpoint_response
 	{
 		// False when the request never got an answer: DNS, TLS, timeout, refused
-		// connection. Distinguished from an answer that said no, because only this one is
-		// worth retrying.
+		// connection. Distinguished from an answer that said no, because only this one, and
+		// an answer of 429 or 5xx (`is_token_endpoint_unavailable_status`), is worth
+		// retrying.
 		bool transport_succeeded = false;
 
 		int http_status_code = 0;
@@ -407,6 +412,20 @@ namespace sesh_ai::auth
 	// measured from when the failed attempt completed. Decision D9 compares a fixed delay
 	// with backoff; see the header comment.
 	inline constexpr std::chrono::seconds refresh_retry_delay{30};
+
+	// Whether an answer from the token endpoint says the endpoint is unavailable rather
+	// than that it refused: 429 (Cognito throttling) or any 5xx. Such an answer says nothing
+	// about the refresh token or the authorization code, so it is handled as a transport
+	// failure (requirements 17.5 and 17.14): a refresh keeps the session and retries after
+	// `refresh_retry_delay`, and a sign-in fails as retryable. The status decides before
+	// any `error` in the body, because a server error may carry one too. Only a 4xx is a
+	// refusal.
+	inline bool is_token_endpoint_unavailable_status(int http_status_code)
+	{
+		constexpr int too_many_requests = 429;
+
+		return http_status_code == too_many_requests || (http_status_code >= 500 && http_status_code <= 599);
+	}
 
 	class TokenManager
 	{
@@ -669,18 +688,22 @@ namespace sesh_ai::auth
 
 			token_endpoint_response response = token_endpoint_.exchange(request);
 
-			if (!response.transport_succeeded)
+			const bool endpoint_unavailable = !response.transport_succeeded ||
+				is_token_endpoint_unavailable_status(response.http_status_code);
+
+			if (endpoint_unavailable)
 			{
-				// The existing token is untouched and very likely still valid — that is
-				// what the lead time bought. Back to signed_in, and the next attempt is
-				// due 30 seconds after this one completed (decision D9), read from the
-				// clock now that the exchange has returned so a slow failure does not eat
-				// into the delay. This holds past the access token's expiry too.
+				// No answer, or a 429 or 5xx, which is Cognito unavailable rather than
+				// Cognito refusing (see `is_token_endpoint_unavailable_status`). The
+				// existing token is untouched and very likely still valid — that is what
+				// the lead time bought. Back to signed_in, and the next attempt is due 30
+				// seconds after this one completed (decision D9), read from the clock now
+				// that the exchange has returned so a slow failure does not eat into the
+				// delay. This holds past the access token's expiry too.
 				state_ = authentication_state::signed_in;
 				refresh_at_ = read_clock_() + refresh_retry_delay;
 
-				return operation_outcome::failure(
-					sign_in_failure::token_endpoint_unreachable, "the token endpoint could not be reached", true);
+				return unavailable_endpoint_failure(response);
 			}
 
 			const operation_outcome accepted = accept_token_response(response, false);
@@ -857,10 +880,11 @@ namespace sesh_ai::auth
 				? sign_in_failure::code_rejected
 				: sign_in_failure::refresh_token_refused;
 
-			if (!response.transport_succeeded)
+			// Checked before `error`: a 429 or 5xx is the endpoint unavailable, not a
+			// refusal, even when the body names an error.
+			if (!response.transport_succeeded || is_token_endpoint_unavailable_status(response.http_status_code))
 			{
-				return operation_outcome::failure(
-					sign_in_failure::token_endpoint_unreachable, "the token endpoint could not be reached", true);
+				return unavailable_endpoint_failure(response);
 			}
 
 			if (!response.error.empty())
@@ -934,6 +958,28 @@ namespace sesh_ai::auth
 			state_ = authentication_state::signed_in;
 
 			return operation_outcome::success();
+		}
+
+		// The retryable failure for an exchange that got no answer, or a 429 or 5xx. The
+		// reason names the status and Cognito's `error` code, both public values, and never
+		// `error_description`, which is not ours.
+		static operation_outcome unavailable_endpoint_failure(const token_endpoint_response& response)
+		{
+			if (!response.transport_succeeded)
+			{
+				return operation_outcome::failure(
+					sign_in_failure::token_endpoint_unreachable, "the token endpoint could not be reached", true);
+			}
+
+			std::string reason =
+				"the token endpoint is unavailable: it answered with status " + std::to_string(response.http_status_code);
+
+			if (!response.error.empty())
+			{
+				reason += " (" + response.error + ")";
+			}
+
+			return operation_outcome::failure(sign_in_failure::token_endpoint_unreachable, std::move(reason), true);
 		}
 
 		static bool is_bearer_token_type(std::string_view token_type)

@@ -1,6 +1,10 @@
 // Property 38: Token refresh — a transport failure keeps the session and spaces the
 // retries.
 //
+// A transport failure here is no answer at all, or an answer of 5xx or 429, which is the
+// token endpoint unavailable rather than refusing (`is_token_endpoint_unavailable_status`).
+// The generated refusals are all 4xx.
+//
 // *For any* sequence of refresh outcomes that are transport failures, each failure leaves
 // the access, ID, and refresh tokens byte-for-byte unchanged and the state `signed_in`,
 // and the next refresh attempt the worker makes on its own is no earlier than 30 seconds
@@ -265,7 +269,43 @@ namespace {
 		std::size_t successes_without_new_refresh_token = 0;
 		std::size_t refusals = 0;
 		std::size_t refusals_after_failures = 0;
+		std::size_t unanswered_failures = 0;
+		std::size_t server_error_failures = 0;
+		std::size_t throttled_failures = 0;
+		std::size_t unavailable_answers_carrying_an_error = 0;
 	};
+
+	// A transport-style failure: no answer at all, or an answer of 5xx or 429, sometimes
+	// with an `error` in the body, which does not make it a refusal.
+	token_endpoint_response unavailable_response(SequenceChoices& choices, PropertyCoverage& coverage)
+	{
+		token_endpoint_response response;
+
+		switch (choices.below(3)) {
+		case 0:
+			response.transport_succeeded = false;
+			++coverage.unanswered_failures;
+			return response;
+		case 1:
+			response.transport_succeeded = true;
+			response.http_status_code = 500 + static_cast<int>(choices.below(100));
+			++coverage.server_error_failures;
+			break;
+		default:
+			response.transport_succeeded = true;
+			response.http_status_code = 429;
+			++coverage.throttled_failures;
+			break;
+		}
+
+		if (choices.chance(1, 3)) {
+			response.error = "invalid_grant";
+			response.error_description = "Service unavailable";
+			++coverage.unavailable_answers_carrying_an_error;
+		}
+
+		return response;
+	}
 
 	constexpr std::uint64_t sequence_count = 400;
 	constexpr std::uint64_t maximum_steps_per_sequence = 30;
@@ -365,12 +405,9 @@ namespace {
 				coverage.instant_failures += latency == milliseconds{0} ? 1 : 0;
 				coverage.failures_slower_than_the_retry_delay += latency > refresh_retry_delay ? 1 : 0;
 
-				// An unscripted exchange is a transport failure; a scripted one carries the
-				// latency.
-				token_endpoint_response unreachable;
-
-				unreachable.transport_succeeded = false;
-				token_endpoint.script.push_back({latency, unreachable});
+				// No answer, or a 5xx or 429, which is the endpoint unavailable and handled
+				// the same way. Scripted so that it carries the latency.
+				token_endpoint.script.push_back({latency, unavailable_response(choices, coverage)});
 			}
 
 			const std::string tokens_before = describe_tokens(token_manager);
@@ -495,4 +532,8 @@ TEST_CASE("Property 38: a transport failure keeps the session and spaces the ret
 	REQUIRE(coverage.successes_without_new_refresh_token > 0);
 	REQUIRE(coverage.refusals > 0);
 	REQUIRE(coverage.refusals_after_failures > 0);
+	REQUIRE(coverage.unanswered_failures > 0);
+	REQUIRE(coverage.server_error_failures > 0);
+	REQUIRE(coverage.throttled_failures > 0);
+	REQUIRE(coverage.unavailable_answers_carrying_an_error > 0);
 }

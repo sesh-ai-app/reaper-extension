@@ -584,7 +584,10 @@ set(SESH_AI_RAPIDJSON_ARCHIVE_SHA256 "3c9995d06ec49fa0d47d31e2abaf6aadc08395c98a
 
 # The certificate patch (decision D7). At the pin the library's TLS setup verifies
 # nothing, so this patch sets verify_peer, checks the host name against the
-# certificate, and calls the extension's trust-root hook. It is written against
+# certificate, and calls the extension's trust-root hook. The same patch cancels a
+# namespace socket's CONNECT or close timer on CONNECT_ERROR and when the transport
+# closes, so the connect after a refused handshake does not wait 20 seconds for it
+# (DEPENDENCIES.md, "The connection timer"). It is written against
 # this exact commit: RE-CHECK IT WHENEVER THE PIN MOVES. A hunk that no longer
 # matches the fetched source exactly once fails the configure step, by design, so
 # a moved pin cannot quietly build an unverified client. Applied by

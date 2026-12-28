@@ -284,7 +284,9 @@ including `emit`. No patch is needed for this. Three things to respect:
 `cmake/patches/socket-io-client-verify-peer.patch` is applied to the fetched
 archive by the `PATCH_COMMAND` on its `FetchContent_Declare` (decision D7 in the
 monorepo design). It is written against the pinned commit and has to be re-checked
-whenever the pin moves. It changes three files:
+whenever the pin moves. It makes two changes. The certificate change is described
+here; the timer change, in `src/sio_socket.cpp`, under "The connection timer" below.
+The certificate change touches three files:
 
 - **`src/sio_client.h`** gains two `sio::client_options` fields:
   `load_tls_trust_roots`, called with each new `SSL_CTX`, and
@@ -351,6 +353,56 @@ failed at the WebSocket upgrade, as a site that is not a Socket.IO server should
 with the trust-root hook adding nothing it was refused with "unable to get local
 issuer certificate". The Windows and Linux branches are compiled by CI and have not
 been run against a live server.
+
+### The connection timer
+
+The same patch file carries a second change, to `src/sio_socket.cpp`, because a
+namespace socket's timer could outlive the connection it was for. At the pin:
+
+- `socket::impl::send_connect` (lines 287-296) starts a 20 second
+  `m_connection_timer` when it sends the CONNECT packet carrying the `auth`. Only
+  `on_connected` (316-322), on the server's CONNECT answer, and `on_close` cancel it.
+  A CONNECT_ERROR reaches `on_socketio_error` (490-493), which calls the error
+  listener and leaves the timer running.
+- `socket::impl::close` (298-314) on a connected socket sends DISCONNECT and reuses
+  the same member as a 3 second timer that calls `on_close`. Only the server's
+  DISCONNECT ends that wait early.
+- `socket::impl::on_disconnect` (370-381), which the client calls on every socket
+  when the transport closes or fails, cancels neither.
+
+A pending timer keeps the library's io loop running after the transport has closed,
+and `client_impl::connect` joins that loop's thread when the client is closing or
+closed (`src/internal/sio_client_impl.cpp:90-104`). So after a refused handshake,
+the Transport Client's retry (requirement 3.6) blocked the Network Worker until
+about 20 seconds after the refused CONNECT, and closing a connected socket held the
+next connect, and the destructor's `sync_close`, for 3 seconds.
+
+The patch adds two hunks:
+
+- **`on_socketio_error`** cancels and drops the CONNECT timer when the socket is not
+  connected, because a CONNECT_ERROR is the server's answer to the CONNECT, as a
+  CONNECT is in `on_connected`.
+- **`on_disconnect`** cancels and drops whichever timer is pending. With the
+  transport gone, no CONNECT answer can arrive and no DISCONNECT is worth waiting
+  for. The close timer's handler is bound without the error code, so cancelling it
+  runs `on_close` straight away, which is what its expiry would have done 3 seconds
+  later. The CONNECT timer's handler, `timeout_connection`, returns on the error.
+
+A socket whose CONNECT gets no answer at all, with the transport still open, still
+times out after 20 seconds as upstream intends. The timer has no other users.
+
+It is in the same file rather than a second patch because the applier keeps one
+pristine copy per file and one command per fetch, and a single patch keeps one
+digest, one atomic check of every hunk before any file is written, and one thing to
+re-check when the pin moves. The file name still says what the first change does.
+
+What the extension does on top of this, for requirement 17.6: after
+`expired_token`, `SocketIoConnection::open` is usually called while the old
+transport is still open, and the library's `connect` does nothing then. `open` posts
+the close to the io thread, waits for it to run, and then calls `connect`, which
+joins the closing loop and starts the new attempt
+(`src/transport/socket_io_attempt_start.h`). It cannot close and connect from the
+io thread, because `connect` would join that thread from itself.
 
 ### The supply-chain position
 

@@ -156,16 +156,21 @@
 // Each attempt `open` started therefore ends in exactly one report, and an accepted one
 // in exactly one drop, whichever listeners fire.
 //
-// One cost is left, and it is the library's. A CONNECT packet starts a 20 second timer on
-// the socket that only the server's CONNECT answer cancels, and CONNECT_ERROR does not.
-// The timer keeps the connection loop alive after the transport closes, and the next
-// `connect` joins that loop. So the attempt after a refused handshake (the
-// refresh-and-retry-once of requirement 3.6) blocks the Network Worker until about 20
-// seconds after the refused CONNECT. Cancelling the timer on CONNECT_ERROR is a small
-// addition to the patch in cmake/patches/, and is not made here.
+// The next `connect` joins the previous connection's loop, so it waits for that loop to
+// end. At the pin a CONNECT packet starts a 20 second timer on the socket that only the
+// server's CONNECT answer cancelled, and a close a 3 second one, and either kept the loop
+// running after the transport closed. The patch in cmake/patches/ cancels both when a
+// CONNECT_ERROR arrives or the transport closes (DEPENDENCIES.md, "The connection
+// timer"), so the retry after a refused handshake (requirement 3.6) waits only for the
+// WebSocket close.
+//
+// An attempt requested while the previous transport is still open, which is the usual
+// case after `expired_token` (requirement 17.6), closes it first and then connects, as
+// one attempt with no backoff. transport/socket_io_attempt_start.h says how.
 
 #include <transport/transport_client.h>
 #include <transport/platform_trust_roots.h>
+#include <transport/socket_io_attempt_start.h>
 #include <transport/socket_io_executor.h>
 #include <transport/socket_message_conversion.h>
 
@@ -671,37 +676,43 @@ namespace sesh_ai::transport {
 	{
 		LibrarySide* const side = library_side_.get();
 
-		// The library's `connect` does nothing while a transport is open, so an attempt
-		// started now would never report. Close it on the io thread and report the
-		// attempt as not started: the Transport Client backs off and tries again,
-		// by which time the close has run.
-		if (side->client->opened()) {
-			side->executor.post([side] {
-				run_without_throwing([&] { side->close_at_request(); });
-			});
-
-			return false;
-		}
-
 		// A copy, carried in the posted work and zeroised when that work is destroyed.
 		// The `HandshakeAuth` itself stays the caller's local.
 		const auth::secret_string access_token = handshake_auth.access_token();
 
-		side->executor.post([side, access_token] {
+		// The library's `connect` does nothing while a transport is open, so a
+		// transport still open from the previous connection is closed on the io thread
+		// first, and this waits for that close before connecting.
+		// transport/socket_io_attempt_start.h.
+		SocketIoAttemptSteps steps;
+
+		steps.transport_is_open = [side] { return side->client->opened(); };
+
+		steps.post_to_io_thread = [side](std::function<void()> work) {
+			side->executor.post(std::move(work));
+		};
+
+		steps.close_at_request = [side] {
+			run_without_throwing([&] { side->close_at_request(); });
+		};
+
+		steps.prepare_handshake = [side, access_token] {
 			run_without_throwing([&] { side->prepare_handshake(access_token); });
-		});
+		};
 
 		// No query string and no extra headers. The three fields requirement 3.1 names
 		// go in the `auth` object and nowhere else: a token in the query string is a
 		// token in the server's access log.
-		side->client->connect(
-			endpoint.url(),
-			std::map<std::string, std::string>{},
-			std::map<std::string, std::string>{},
-			side->handshake_auth_message
-		);
+		steps.connect = [side, &endpoint] {
+			side->client->connect(
+				endpoint.url(),
+				std::map<std::string, std::string>{},
+				std::map<std::string, std::string>{},
+				side->handshake_auth_message
+			);
+		};
 
-		return true;
+		return start_socket_io_attempt(std::move(steps));
 	}
 
 	void SocketIoConnection::close()

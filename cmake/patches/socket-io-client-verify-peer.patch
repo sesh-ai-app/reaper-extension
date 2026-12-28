@@ -18,6 +18,20 @@ It does not set SNI, because websocketpp's TLS socket already does, and it adds
 no way to post work onto the io thread, because client_options::io_context
 already is one.
 
+It also stops a namespace socket's timer outliving the connection
+(DEPENDENCIES.md, "The connection timer"). At the pin, send_connect starts a
+20 second timer that only the server's CONNECT cancels, and socket::close starts
+a 3 second one that only the server's DISCONNECT ends early. Either keeps the io
+loop running after the transport has closed, and the next connect joins that
+loop, so a retry after a refused handshake waited about 20 seconds. In
+src/sio_socket.cpp this patch:
+
+  - cancels the CONNECT timer when a CONNECT_ERROR arrives, which is the
+    server's answer to the CONNECT;
+  - cancels whichever timer is pending when the transport closes
+    (socket::impl::on_disconnect). For the close timer that runs on_close at
+    once, which is what its expiry would have done.
+
 Re-check this patch whenever the pin moves. A hunk whose text is not found
 exactly once in the fetched file fails the configure step.
 
@@ -148,3 +162,38 @@ exactly once in the fetched file fails the configure step.
      };
      
      class client {
+--- a/src/sio_socket.cpp
++++ b/src/sio_socket.cpp
+@@ -378,6 +378,17 @@
+                 m_packet_queue.pop();
+             }
+         }
++        // Sesh AI patch: the transport is gone, so no answer to a CONNECT can
++        // arrive and no DISCONNECT is worth waiting for. Left pending, the timer
++        // keeps the io loop running, and the next connect, which joins that
++        // loop, waits for it: up to 20 s after a CONNECT, 3 s after a close.
++        // Cancelling the close timer runs on_close now rather than then.
++        if(m_connection_timer)
++        {
++            asio::error_code ec;
++            m_connection_timer->cancel(ec);
++            m_connection_timer.reset();
++        }
+     }
+     
+     void socket::impl::on_message_packet(packet const& p)
+@@ -489,6 +500,14 @@
+     
+     void socket::impl::on_socketio_error(message::ptr const& err_message)
+     {
++        // Sesh AI patch: CONNECT_ERROR answers the CONNECT, so the 20 s wait
++        // for an answer ends here, as a CONNECT ends it in on_connected.
++        if(!m_connected && m_connection_timer)
++        {
++            asio::error_code ec;
++            m_connection_timer->cancel(ec);
++            m_connection_timer.reset();
++        }
+         if(m_error_listener)m_error_listener(err_message);
+     }
+     

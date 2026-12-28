@@ -1443,7 +1443,10 @@ namespace sesh_ai::transport {
 	// It owns the `io_context` the client runs on (transport/socket_io_executor.h).
 	// `open`, `close`, and `send_envelope` are called on the Network Worker and post
 	// their library work onto the io thread, because `sio::socket::emit` is not safe
-	// anywhere else (task 35.1).
+	// anywhere else (task 35.1). `open` blocks the Network Worker while the library's
+	// `connect` waits for the previous connection's loop to end, and, when that
+	// connection's transport is still open, while it is closed first
+	// (transport/socket_io_attempt_start.h).
 	//
 	// The client verifies the server's certificate and host name, through the patch
 	// applied to the library at fetch time and the operating system's trust roots

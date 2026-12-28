@@ -14,20 +14,24 @@
 #include <cstddef>
 #include <optional>
 #include <string>
+#include <vector>
 
 #include <catch2/catch_test_macros.hpp>
+#include <catch2/generators/catch_generators.hpp>
 
 #include <auth/token_manager.h>
 
 #include "authentication_test_doubles.h"
 
 using sesh_ai::auth::authentication_state;
+using sesh_ai::auth::is_token_endpoint_unavailable_status;
 using sesh_ai::auth::operation_outcome;
 using sesh_ai::auth::parse_redirect_url;
 using sesh_ai::auth::percent_encode_component;
 using sesh_ai::auth::refresh_lead_time;
 using sesh_ai::auth::refresh_retry_delay;
 using sesh_ai::auth::secret_string;
+using sesh_ai::auth::sign_in_failure;
 using sesh_ai::auth::token_endpoint_request;
 using sesh_ai::auth::token_endpoint_response;
 using sesh_ai::auth::token_grant;
@@ -392,6 +396,61 @@ TEST_CASE("a token endpoint that refuses the exchange is not retried", "[auth][t
 	REQUIRE_FALSE(completed.retryable);
 	REQUIRE(completed.failure_reason.find("invalid_grant") != std::string::npos);
 	REQUIRE(fixture.token_manager.state() == authentication_state::failed);
+}
+
+TEST_CASE("a 5xx or 429 during sign-in fails as retryable, not as a rejected code",
+	"[auth][token_manager]")
+{
+	// Requirement 17.14: Cognito unavailable is the endpoint not being reached, and the panel
+	// says the sign-in can be retried. Even a body carrying an `error` does not make it a
+	// refusal.
+	const int status = GENERATE(500, 502, 503, 599, 429);
+	const bool carries_error = GENERATE(false, true);
+
+	CAPTURE(status, carries_error);
+
+	authentication_fixture fixture;
+
+	token_endpoint_response unavailable;
+
+	unavailable.transport_succeeded = true;
+	unavailable.http_status_code = status;
+
+	if (carries_error)
+	{
+		unavailable.error = "invalid_grant";
+	}
+
+	fixture.token_endpoint.scripted_responses.push_back(unavailable);
+
+	REQUIRE(fixture.token_manager.begin_sign_in().succeeded);
+
+	const operation_outcome completed =
+		fixture.token_manager.complete_sign_in(fixture.redirect_with_code("the-code"));
+
+	REQUIRE_FALSE(completed.succeeded);
+	REQUIRE(completed.retryable);
+	REQUIRE(completed.failure_kind == sign_in_failure::token_endpoint_unreachable);
+	REQUIRE(completed.failure_reason.find(std::to_string(status)) != std::string::npos);
+	REQUIRE(fixture.token_manager.state() == authentication_state::failed);
+	REQUIRE_FALSE(fixture.token_manager.usable_access_token().has_value());
+}
+
+TEST_CASE("the unavailable statuses are 429 and 500 to 599", "[auth][token_manager]")
+{
+	REQUIRE(is_token_endpoint_unavailable_status(429));
+	REQUIRE(is_token_endpoint_unavailable_status(500));
+	REQUIRE(is_token_endpoint_unavailable_status(503));
+	REQUIRE(is_token_endpoint_unavailable_status(599));
+
+	REQUIRE_FALSE(is_token_endpoint_unavailable_status(200));
+	REQUIRE_FALSE(is_token_endpoint_unavailable_status(400));
+	REQUIRE_FALSE(is_token_endpoint_unavailable_status(401));
+	REQUIRE_FALSE(is_token_endpoint_unavailable_status(428));
+	REQUIRE_FALSE(is_token_endpoint_unavailable_status(430));
+	REQUIRE_FALSE(is_token_endpoint_unavailable_status(499));
+	REQUIRE_FALSE(is_token_endpoint_unavailable_status(600));
+	REQUIRE_FALSE(is_token_endpoint_unavailable_status(0));
 }
 
 TEST_CASE("an unusable token response is refused rather than half-accepted",
@@ -875,9 +934,125 @@ TEST_CASE("a refused refresh token ends the session", "[auth][token_manager]")
 	REQUIRE_FALSE(outcome.succeeded);
 	REQUIRE_FALSE(outcome.retryable);
 	REQUIRE(outcome.failure_reason.find("invalid_grant") != std::string::npos);
+	REQUIRE(outcome.failure_kind == sign_in_failure::refresh_token_refused);
 	REQUIRE(fixture.token_manager.state() == authentication_state::failed);
 	REQUIRE_FALSE(fixture.token_manager.usable_access_token().has_value());
+	REQUIRE_FALSE(fixture.token_manager.scheduled_refresh_time().has_value());
 	REQUIRE(fixture.token_manager.describe_for_log().find("<absent>") != std::string::npos);
+}
+
+TEST_CASE("a 503 or 429 during a refresh keeps the session and retries 30 seconds later",
+	"[auth][token_manager]")
+{
+	// Requirement 17.5: Cognito unavailable is the same kind of failure as Cognito
+	// unreachable. Tokens and state are unchanged, and the next attempt is due 30 seconds
+	// after this one completed, even when the body carries an `error`.
+	const int status = GENERATE(503, 429);
+	const bool carries_error = GENERATE(false, true);
+
+	CAPTURE(status, carries_error);
+
+	authentication_fixture fixture;
+
+	fixture.token_endpoint.scripted_responses.push_back(successful_token_response(3600));
+
+	token_endpoint_response unavailable;
+
+	unavailable.transport_succeeded = true;
+	unavailable.http_status_code = status;
+
+	if (carries_error)
+	{
+		unavailable.error = "invalid_grant";
+	}
+
+	fixture.token_endpoint.scripted_responses.push_back(unavailable);
+	fixture.token_endpoint.scripted_responses.push_back(
+		successful_token_response(3600, example_rotated_access_token, nullptr));
+
+	sign_in(fixture.token_manager, fixture.login_page);
+
+	fixture.clock.advance(std::chrono::seconds{3300});
+
+	const std::string tokens_before = fixture.token_manager.describe_for_log();
+	const std::optional<operation_outcome> failed = fixture.token_manager.refresh_if_due();
+
+	REQUIRE(failed.has_value());
+	REQUIRE_FALSE(failed->succeeded);
+	REQUIRE(failed->retryable);
+	REQUIRE(failed->failure_kind == sign_in_failure::token_endpoint_unreachable);
+	REQUIRE(fixture.token_manager.state() == authentication_state::signed_in);
+	REQUIRE(fixture.token_manager.describe_for_log().substr(0, tokens_before.find(" expires_in=")) ==
+		tokens_before.substr(0, tokens_before.find(" expires_in=")));
+	REQUIRE(fixture.token_manager.usable_access_token()->reveal() == std::string{example_access_token});
+	REQUIRE(fixture.token_manager.usable_id_token()->reveal() == std::string{example_id_token});
+	REQUIRE(fixture.token_manager.scheduled_refresh_time() == fixture.clock.now() + refresh_retry_delay);
+
+	fixture.clock.advance(refresh_retry_delay - std::chrono::seconds{1});
+
+	REQUIRE_FALSE(fixture.token_manager.refresh_if_due().has_value());
+
+	fixture.clock.advance(std::chrono::seconds{1});
+
+	const std::optional<operation_outcome> retried = fixture.token_manager.refresh_if_due();
+
+	REQUIRE(retried.has_value());
+	REQUIRE(retried->succeeded);
+	REQUIRE(fixture.token_endpoint.received_requests[2].refresh_token.reveal() ==
+		std::string{example_refresh_token});
+	REQUIRE(fixture.token_manager.usable_access_token()->reveal() ==
+		std::string{example_rotated_access_token});
+}
+
+TEST_CASE("repeated 5xx answers during a refresh space each retry 30 seconds apart",
+	"[auth][token_manager]")
+{
+	authentication_fixture fixture;
+
+	fixture.token_endpoint.scripted_responses.push_back(successful_token_response(3600));
+
+	const std::vector<int> statuses{500, 502, 503, 504, 429, 599, 503, 503, 503, 503, 503, 503};
+
+	for (const int status : statuses)
+	{
+		token_endpoint_response unavailable;
+
+		unavailable.transport_succeeded = true;
+		unavailable.http_status_code = status;
+
+		fixture.token_endpoint.scripted_responses.push_back(unavailable);
+	}
+
+	sign_in(fixture.token_manager, fixture.login_page);
+
+	fixture.clock.advance(std::chrono::seconds{3300});
+
+	// Twelve attempts at 30-second spacing take six minutes, past the token's expiry five
+	// minutes in, and the retries carry on.
+	for (std::size_t attempt = 0; attempt < statuses.size(); ++attempt)
+	{
+		CAPTURE(attempt, statuses[attempt]);
+
+		const std::optional<operation_outcome> failed = fixture.token_manager.refresh_if_due();
+
+		REQUIRE(failed.has_value());
+		REQUIRE_FALSE(failed->succeeded);
+		REQUIRE(failed->retryable);
+		REQUIRE(fixture.token_manager.state() == authentication_state::signed_in);
+		REQUIRE(fixture.token_manager.time_until_refresh_due() == refresh_retry_delay);
+
+		fixture.clock.advance(refresh_retry_delay - std::chrono::seconds{1});
+
+		REQUIRE_FALSE(fixture.token_manager.refresh_if_due().has_value());
+
+		fixture.clock.advance(std::chrono::seconds{1});
+	}
+
+	REQUIRE(fixture.token_endpoint.received_requests.size() == 1 + statuses.size());
+	REQUIRE(fixture.token_manager.refresh_due());
+	REQUIRE(fixture.token_endpoint.received_requests.back().refresh_token.reveal() ==
+		std::string{example_refresh_token});
+	REQUIRE(fixture.token_manager.describe_for_log().find("refresh_token=<absent>") == std::string::npos);
 }
 
 TEST_CASE("refreshing without a session is refused", "[auth][token_manager]")
