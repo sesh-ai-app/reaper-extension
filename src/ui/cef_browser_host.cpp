@@ -46,15 +46,23 @@
 #include <mutex>
 #include <string>
 #include <utility>
+#include <variant>
 #include <vector>
 
+#include <auth/secret_string.h>
+#include <ui/bridge_hand_off.h>
 #include <ui/renderer_bridge_binding.h>
+#include <ui/request_policy.h>
 
 #include <include/cef_app.h>
 #include <include/cef_browser.h>
 #include <include/cef_client.h>
 #include <include/cef_life_span_handler.h>
+#include <include/cef_load_handler.h>
 #include <include/cef_process_message.h>
+#include <include/cef_request.h>
+#include <include/cef_request_handler.h>
+#include <include/cef_resource_request_handler.h>
 #include <include/cef_task.h>
 #include <include/cef_values.h>
 
@@ -141,10 +149,167 @@ namespace sesh_ai::ui {
 			CefPostTask(TID_UI, new posted_task<CallableType>{std::move(callable)});
 		}
 
-		// One message from JavaScript, waiting for the main thread.
-		struct queued_message_from_javascript {
-			std::string message_name;
-			std::string serialized_json;
+		// A URL CEF reported, held as a secret from the moment it is converted. Any URL a
+		// callback sees might be the sign-in redirect, whose query carries the
+		// authorization code, so the UTF-8 copy is zeroized when it goes out of scope.
+		// CEF's own UTF-16 `CefString` is beyond this code's reach.
+		auth::secret_string url_as_secret(const CefString& url)
+		{
+			std::string converted = url.ToString();
+			return auth::secret_string::adopt(converted);
+		}
+
+		// CEF's resource types, one for one (`ui/request_policy.h` says why the
+		// description carries them). An unknown value, from a CEF newer than the pinned
+		// one, is a subresource, which the policy treats no differently.
+		ResourceRequestType to_resource_request_type(cef_resource_type_t resource_type)
+		{
+			switch (resource_type) {
+			case RT_MAIN_FRAME:
+				return ResourceRequestType::main_frame;
+			case RT_SUB_FRAME:
+				return ResourceRequestType::sub_frame;
+			case RT_STYLESHEET:
+				return ResourceRequestType::stylesheet;
+			case RT_SCRIPT:
+				return ResourceRequestType::script;
+			case RT_IMAGE:
+				return ResourceRequestType::image;
+			case RT_FONT_RESOURCE:
+				return ResourceRequestType::font_resource;
+			case RT_SUB_RESOURCE:
+				return ResourceRequestType::sub_resource;
+			case RT_OBJECT:
+				return ResourceRequestType::object;
+			case RT_MEDIA:
+				return ResourceRequestType::media;
+			case RT_WORKER:
+				return ResourceRequestType::worker;
+			case RT_SHARED_WORKER:
+				return ResourceRequestType::shared_worker;
+			case RT_PREFETCH:
+				return ResourceRequestType::prefetch;
+			case RT_FAVICON:
+				return ResourceRequestType::favicon;
+			case RT_XHR:
+				return ResourceRequestType::xhr;
+			case RT_PING:
+				return ResourceRequestType::ping;
+			case RT_SERVICE_WORKER:
+				return ResourceRequestType::service_worker;
+			case RT_CSP_REPORT:
+				return ResourceRequestType::csp_report;
+			case RT_PLUGIN_RESOURCE:
+				return ResourceRequestType::plugin_resource;
+			case RT_NAVIGATION_PRELOAD_MAIN_FRAME:
+				return ResourceRequestType::navigation_preload_main_frame;
+			case RT_NAVIGATION_PRELOAD_SUB_FRAME:
+				return ResourceRequestType::navigation_preload_sub_frame;
+			default:
+				return ResourceRequestType::sub_resource;
+			}
+		}
+
+		// The backstop for requirement 17.9, and the run-time half of
+		// `evaluate_resource_request` (task 43.2, decision D2).
+		//
+		// One per request, because `OnResourceRedirect` and the `OnBeforeResourceLoad`
+		// that follows it belong to the same request and the redirect flag is that
+		// request's alone. Every method runs on CEF's IO thread.
+		//
+		// The decision is `decide_resource_request`, made in `OnBeforeResourceLoad` from
+		// the request's current URL. CEF restarts a redirected request and calls
+		// `OnBeforeResourceLoad` again with the new URL, which is how a redirect to the
+		// redirect URI is refused before it is sent. For a main-frame navigation,
+		// `OnBeforeBrowse` has already run on the UI thread, at the start of the
+		// navigation and again at each redirect, so a navigation to the redirect URI was
+		// cancelled and handed off there before this sees it. This hands nothing off.
+		//
+		// Nothing is logged here. A refusal reason is fixed text, but the URL it was
+		// about may carry the authorization code, and naming one without the other is no
+		// use to a reader.
+		//
+		// Unverified until checkpoint 28 runs it: the suite cannot reach this class, and
+		// the ordering between `OnBeforeBrowse` and this callback, and the restart after a
+		// redirect, are CEF's network-service behaviour at the pinned version.
+		class panel_resource_request_handler final : public CefResourceRequestHandler {
+		public:
+			panel_resource_request_handler(const std::string& configured_redirect_uri, bool is_navigation)
+				: configured_redirect_uri_{configured_redirect_uri},
+				is_navigation_{is_navigation}
+			{
+			}
+
+			ReturnValue OnBeforeResourceLoad(
+				CefRefPtr<CefBrowser> browser,
+				CefRefPtr<CefFrame> frame,
+				CefRefPtr<CefRequest> request,
+				CefRefPtr<CefCallback> callback) override
+			{
+				(void) browser;
+				(void) callback;
+
+				const auth::secret_string requested_url = url_as_secret(request->GetURL());
+
+				// A request with no frame (a service worker's) has no page to judge it
+				// by, so its frame URL is empty, which `evaluate_resource_request` refuses.
+				const bool has_frame = frame.get() != nullptr;
+				const bool is_main_frame = has_frame && frame->IsMain();
+				const auth::secret_string frame_url =
+					has_frame ? url_as_secret(frame->GetURL()) : auth::secret_string{};
+
+				const CefRefPtr<CefFrame> parent_frame =
+					has_frame ? frame->GetParent() : CefRefPtr<CefFrame>{};
+				const auth::secret_string parent_frame_url = parent_frame.get() != nullptr
+					? url_as_secret(parent_frame->GetURL())
+					: auth::secret_string{};
+
+				ResourceRequestFrameReport frame_report;
+				frame_report.is_navigation = is_navigation_;
+				frame_report.frame =
+					is_main_frame ? ResourceRequestFrame::main_frame : ResourceRequestFrame::subframe;
+				frame_report.frame_url = frame_url.reveal();
+				frame_report.parent_frame_url = parent_frame_url.reveal();
+
+				ResourceRequestDescription description;
+				description.requested_url = requested_url.reveal();
+				description.requesting_page_url =
+					requesting_page_url_for(frame_report, description.requested_url);
+				description.frame = frame_report.frame;
+				description.resource_type = to_resource_request_type(request->GetResourceType());
+				description.is_redirect = redirected_;
+
+				const ResourceRequestVerdict verdict =
+					decide_resource_request(description, configured_redirect_uri_);
+
+				return verdict.permitted ? RV_CONTINUE : RV_CANCEL;
+			}
+
+			void OnResourceRedirect(
+				CefRefPtr<CefBrowser> browser,
+				CefRefPtr<CefFrame> frame,
+				CefRefPtr<CefRequest> request,
+				CefRefPtr<CefResponse> response,
+				CefString& new_url) override
+			{
+				(void) browser;
+				(void) frame;
+				(void) request;
+				(void) response;
+				(void) new_url;
+
+				// Recorded for the description only; the decision is the same either way.
+				redirected_ = true;
+			}
+
+		private:
+			// A copy, so the handler does not depend on the client outliving a request
+			// CEF is still finishing on the IO thread.
+			const std::string configured_redirect_uri_;
+			const bool is_navigation_;
+			bool redirected_ = false;
+
+			IMPLEMENT_REFCOUNTING(panel_resource_request_handler);
 		};
 
 		// The panel's native handle, in whatever `CefWindowHandle` is on this platform.
@@ -184,7 +349,17 @@ namespace sesh_ai::ui {
 	struct CefPanelBrowserHost::cef_state {
 		// The browser-process client. Holds the life-span handler that captures the
 		// browser and the IPC entry point for messages from JavaScript.
-		class client final : public CefClient, public CefLifeSpanHandler {
+		//
+		// It is also the panel's request handler (task 43.2, decision D2), which enforces
+		// at run time the two policies `ui/request_policy.h` decides: the sign-in redirect
+		// is cancelled and handed off, and no frame loads what `evaluate_resource_request`
+		// refuses or the redirect URI. And it is the load handler that tells the tick the
+		// application page has loaded (requirement 30.5).
+		class client final
+			: public CefClient,
+			public CefLifeSpanHandler,
+			public CefLoadHandler,
+			public CefRequestHandler {
 		public:
 			explicit client(cef_state& state)
 				: state_{state}
@@ -196,23 +371,147 @@ namespace sesh_ai::ui {
 				return this;
 			}
 
+			CefRefPtr<CefLoadHandler> GetLoadHandler() override
+			{
+				return this;
+			}
+
+			CefRefPtr<CefRequestHandler> GetRequestHandler() override
+			{
+				return this;
+			}
+
 			// ------------------------------------------------------------------
 			// CefLifeSpanHandler — CEF's UI thread
 			// ------------------------------------------------------------------
 
 			void OnAfterCreated(CefRefPtr<CefBrowser> browser) override
 			{
-				const std::lock_guard<std::mutex> lock{state_.mutex};
-				state_.browser = browser;
+				{
+					const std::lock_guard<std::mutex> lock{state_.mutex};
+					state_.browser = browser;
+				}
+
+				// Outside the lock, which is never held across a call out of this file.
+				if (state_.browser_presence_observer) {
+					state_.browser_presence_observer(true);
+				}
 			}
 
 			void OnBeforeClose(CefRefPtr<CefBrowser> browser) override
 			{
-				const std::lock_guard<std::mutex> lock{state_.mutex};
+				bool panel_browser_closed = false;
 
-				if (state_.browser.get() != nullptr
-					&& state_.browser->IsSame(browser)) {
-					state_.browser = nullptr;
+				{
+					const std::lock_guard<std::mutex> lock{state_.mutex};
+
+					if (state_.browser.get() != nullptr
+						&& state_.browser->IsSame(browser)) {
+						state_.browser = nullptr;
+						panel_browser_closed = true;
+					}
+				}
+
+				if (panel_browser_closed && state_.browser_presence_observer) {
+					state_.browser_presence_observer(false);
+				}
+			}
+
+			// ------------------------------------------------------------------
+			// CefRequestHandler — `OnBeforeBrowse` on CEF's UI thread,
+			// `GetResourceRequestHandler` on its IO thread
+			// ------------------------------------------------------------------
+
+			// Requirement 17.8. Called before the navigation's request is made, and again
+			// before each server redirect is followed (`is_redirect`), which is how
+			// Cognito's 302 to the redirect URI is caught before the URI is requested.
+			// `screen_main_frame_navigation` decides and posts the full URL to the
+			// hand-off once; returning true cancels, so CEF makes no request for it and
+			// calls `OnBeforeBrowse` for it no more. A subframe's navigation is left to
+			// the resource request handler, which refuses the redirect URI and hands
+			// nothing off.
+			//
+			// Every browser using this client is screened, including any popup the
+			// login page opens, because cancelling is the safe half of the decision.
+			// The URL is never logged.
+			bool OnBeforeBrowse(
+				CefRefPtr<CefBrowser> browser,
+				CefRefPtr<CefFrame> frame,
+				CefRefPtr<CefRequest> request,
+				bool user_gesture,
+				bool is_redirect) override
+			{
+				(void) browser;
+				(void) user_gesture;
+
+				if (frame.get() == nullptr || !frame->IsMain()) {
+					return false;
+				}
+
+				const auth::secret_string target_url = url_as_secret(request->GetURL());
+
+				MainFrameNavigation navigation;
+				navigation.target_url = target_url.reveal();
+				navigation.is_redirect = is_redirect;
+
+				return screen_main_frame_navigation(
+					navigation,
+					state_.sign_in_redirect_uri,
+					state_.hand_off
+				);
+			}
+
+			// Requirement 17.9, and `evaluate_resource_request` at run time. A handler
+			// for every request rather than only suspicious ones, because which requests
+			// are suspicious is the decision the handler makes; returning null would let
+			// the request through undecided.
+			CefRefPtr<CefResourceRequestHandler> GetResourceRequestHandler(
+				CefRefPtr<CefBrowser> browser,
+				CefRefPtr<CefFrame> frame,
+				CefRefPtr<CefRequest> request,
+				bool is_navigation,
+				bool is_download,
+				const CefString& request_initiator,
+				bool& disable_default_handling) override
+			{
+				(void) browser;
+				(void) frame;
+				(void) request;
+				(void) is_download;
+				(void) request_initiator;
+				(void) disable_default_handling;
+
+				return new panel_resource_request_handler{state_.sign_in_redirect_uri, is_navigation};
+			}
+
+			// ------------------------------------------------------------------
+			// CefLoadHandler — CEF's UI thread
+			// ------------------------------------------------------------------
+
+			// Requirement 30.5. The application's page finished loading in the panel's
+			// main frame, so the next tick resends the latest sign-in view state to it.
+			// Not called for a navigation `OnBeforeBrowse` cancelled, since that never
+			// commits.
+			void OnLoadEnd(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame> frame, int http_status_code) override
+			{
+				(void) http_status_code;
+
+				if (frame.get() == nullptr) {
+					return;
+				}
+
+				{
+					const std::lock_guard<std::mutex> lock{state_.mutex};
+
+					if (state_.browser.get() == nullptr || !state_.browser->IsSame(browser)) {
+						return;
+					}
+				}
+
+				const std::string frame_url = frame->GetURL().ToString();
+
+				if (is_application_page_load(frame->IsMain(), frame_url)) {
+					state_.hand_off.note_application_page_loaded();
 				}
 			}
 
@@ -270,12 +569,10 @@ namespace sesh_ai::ui {
 				// Dispatcher, and on Windows this is CEF's own thread rather than
 				// REAPER's main one (requirement 22.3). `pump_message_loop`, called from
 				// the timer tick, is what hands it over.
-				queued_message_from_javascript queued;
-				queued.message_name = std::move(read.message_name);
-				queued.serialized_json = std::move(read.serialized_json);
-
-				const std::lock_guard<std::mutex> lock{state_.mutex};
-				state_.messages_from_javascript.push_back(std::move(queued));
+				state_.hand_off.post_message_from_javascript(
+					std::move(read.message_name),
+					std::move(read.serialized_json)
+				);
 
 				return true;
 			}
@@ -286,13 +583,22 @@ namespace sesh_ai::ui {
 			IMPLEMENT_REFCOUNTING(client);
 		};
 
-		// Guards `browser` and `messages_from_javascript`, which are the only members two
-		// threads touch. Never held across a CEF call.
+		// Guards `browser`, the one member here two threads write. Never held across a
+		// CEF call. The hand-off has its own lock.
 		std::mutex mutex;
 
 		CefRefPtr<CefBrowser> browser;
 		CefRefPtr<client> browser_client;
-		std::vector<queued_message_from_javascript> messages_from_javascript;
+
+		// From CEF's UI thread to the main thread: messages from JavaScript, intercepted
+		// sign-in redirects, and the application-page-loaded flag (`ui/bridge_hand_off.h`).
+		BridgeHandOff hand_off;
+
+		// Written on the main thread before `initialize_cef` only, and read without a
+		// lock on CEF's UI and IO threads afterwards. CEF's threads are started by
+		// `CefInitialize`, so every read happens after the last write.
+		std::string sign_in_redirect_uri;
+		CefPanelBrowserHost::BrowserPresenceObserver browser_presence_observer;
 
 #if defined(__APPLE__)
 		// Whether `cef_load_library` succeeded, so the destructor knows whether there is
@@ -359,6 +665,36 @@ namespace sesh_ai::ui {
 	void CefPanelBrowserHost::set_message_from_javascript_handler(MessageFromJavascriptHandler handler)
 	{
 		message_from_javascript_handler_ = std::move(handler);
+	}
+
+	void CefPanelBrowserHost::set_intercepted_redirect_handler(InterceptedRedirectHandler handler)
+	{
+		intercepted_redirect_handler_ = std::move(handler);
+	}
+
+	bool CefPanelBrowserHost::set_sign_in_redirect_uri(std::string redirect_uri)
+	{
+		if (cef_initialized_ || cef_shut_down_) {
+			return false;
+		}
+
+		state_->sign_in_redirect_uri = std::move(redirect_uri);
+		return true;
+	}
+
+	bool CefPanelBrowserHost::set_browser_presence_observer(BrowserPresenceObserver observer)
+	{
+		if (cef_initialized_ || cef_shut_down_) {
+			return false;
+		}
+
+		state_->browser_presence_observer = std::move(observer);
+		return true;
+	}
+
+	bool CefPanelBrowserHost::take_application_page_loaded()
+	{
+		return state_->hand_off.take_application_page_loaded();
 	}
 
 	bool CefPanelBrowserHost::initialize_cef()
@@ -457,6 +793,10 @@ namespace sesh_ai::ui {
 			CefString(&settings.locales_dir_path).FromString(runtime_layout_.locales_directory);
 		}
 
+		// Empty in every layout the extension builds, so `root_cache_path` stays empty and
+		// CEF keeps the profile in memory (requirements 17.7, 26.7). A profile on disk
+		// would carry the managed login page's session cookies into the next launch;
+		// `CefRuntimeLayout::cache_path` has the reasoning.
 		if (!runtime_layout_.cache_path.empty()) {
 			CefString(&settings.root_cache_path).FromString(runtime_layout_.cache_path);
 		}
@@ -635,21 +975,28 @@ namespace sesh_ai::ui {
 
 	void CefPanelBrowserHost::pump_message_loop()
 	{
-		std::vector<queued_message_from_javascript> messages;
+		// Drained and then handled with no lock held: the handlers reach the dispatcher,
+		// which may publish back across the bridge. In arrival order, so a message the
+		// page sent before a redirect was intercepted is handled before it.
+		std::vector<BridgeHandOffItem> items = state_->hand_off.take_all();
 
-		{
-			const std::lock_guard<std::mutex> lock{state_->mutex};
-			messages.swap(state_->messages_from_javascript);
-		}
+		for (BridgeHandOffItem& item : items) {
+			if (auto* const message = std::get_if<HandedOffMessageFromJavascript>(&item)) {
+				if (message_from_javascript_handler_) {
+					message_from_javascript_handler_(
+						std::move(message->message_name),
+						SerializedBridgePayload{std::move(message->serialized_json)}
+					);
+				}
+				continue;
+			}
 
-		// Drained and then handled with no lock held: the handler reaches the dispatcher,
-		// which may publish back across the bridge.
-		if (message_from_javascript_handler_) {
-			for (queued_message_from_javascript& message : messages) {
-				message_from_javascript_handler_(
-					std::move(message.message_name),
-					SerializedBridgePayload{std::move(message.serialized_json)}
-				);
+			// With no handler the redirect is dropped here, and its secret zeroized
+			// when `items` goes out of scope.
+			if (auto* const redirect = std::get_if<InterceptedSignInRedirect>(&item)) {
+				if (intercepted_redirect_handler_) {
+					intercepted_redirect_handler_(std::move(redirect->redirect_url));
+				}
 			}
 		}
 

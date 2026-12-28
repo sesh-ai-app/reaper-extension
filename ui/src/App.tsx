@@ -7,6 +7,7 @@ import {
 	ConversationHistory,
 	ProducerPromptInput,
 	ScriptDownloadList,
+	SignInPanel,
 	StreamErrorBanner,
 	StreamIngestDetails,
 	StreamingResponse,
@@ -36,6 +37,8 @@ import { useConversationState } from './state/use-conversation-state';
  * from belongs outside, where it cannot scroll away mid-task:
  *
  *   - the connection status is in the header, because it qualifies everything below it;
+ *   - the sign-in panel sits beside it in the header, as its own element fed by its own
+ *     part of the state, because a producer can be signed in and disconnected;
  *   - the error banner is above the transcript, where it is read before the text it
  *     explains the absence of;
  *   - the ReaCast ingest details are a persistent panel rather than a transcript entry.
@@ -76,6 +79,7 @@ function App() {
 				<p>{t('application.tagline')}</p>
 
 				<ConnectionStatus connection={state.connection} />
+				<SignInPanel signIn={state.signIn} requestSignIn={conversation.requestSignIn} />
 			</header>
 
 			<StreamErrorBanner error={state.streamError} dismiss={conversation.dismissStreamError} />

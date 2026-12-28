@@ -17,6 +17,7 @@ export * from './markdown-content';
 export * from './producer-prompt-input';
 export * from './response-completeness-notice';
 export * from './script-download-list';
+export * from './sign-in-panel';
 export * from './stream-error-banner';
 export * from './stream-ingest-details';
 export * from './streaming-response';

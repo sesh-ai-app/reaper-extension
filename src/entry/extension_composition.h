@@ -84,6 +84,7 @@
 #include <vector>
 
 #include <context/project_context_builder.h>
+#include <context/project_context_snapshot_request.h>
 #include <daw/alias_store.h>
 #include <daw/object_resolver.h>
 #include <daw/render_coordinator.h>
@@ -102,6 +103,8 @@
 #include <ui/bridge_parsing.h>
 #include <ui/bridge_publishers.h>
 #include <ui/deferred_browser_host.h>
+#include <ui/login_page_presenter.h>
+#include <ui/main_thread_sign_in.h>
 #include <ui/ui_host.h>
 
 namespace sesh_ai::entry {
@@ -878,13 +881,17 @@ namespace sesh_ai::entry {
 			const std::string& serialized_json
 		)>;
 
+		// `panel_sign_in_receiver` is where `panel:sign_in` goes instead of the reader
+		// (task 44.1). Null refuses every `panel:` message.
 		BridgeMessageDispatcherSink(
 			transport::ConfirmationCoordinator<OutboundEnvelopeType>& confirmation_coordinator,
 			OutboundQueue& outbound_queue,
-			MessageReader read_message)
+			MessageReader read_message,
+			ui::PanelSignInReceiver* panel_sign_in_receiver = nullptr)
 			: confirmation_coordinator_{confirmation_coordinator},
 			outbound_queue_{outbound_queue},
-			read_message_{std::move(read_message)}
+			read_message_{std::move(read_message)},
+			panel_sign_in_receiver_{panel_sign_in_receiver}
 		{
 		}
 
@@ -895,6 +902,20 @@ namespace sesh_ai::entry {
 
 		bool accept_message_from_javascript(const ui::BridgeMessage& message) override
 		{
+			// A panel request asks the extension itself and is not a protocol payload, so
+			// it is routed before the reader, which would read it as a prompt and refuse
+			// it for lacking `promptText`. It never reaches the outbound queue.
+			if (ui::is_panel_request_bridge_message(message.message_name())) {
+				++panel_request_count_;
+
+				if (message.message_name() != ui::panel_sign_in_bridge_message_name
+					|| panel_sign_in_receiver_ == nullptr) {
+					return false;
+				}
+
+				return panel_sign_in_receiver_->accept_panel_sign_in(message.payload().serialized_json());
+			}
+
 			if (!read_message_) {
 				++unparseable_message_count_;
 				return false;
@@ -945,6 +966,9 @@ namespace sesh_ai::entry {
 		{
 			return unparseable_message_count_;
 		}
+
+		// `panel:` messages, routed past the reader whatever the receiver decided.
+		std::size_t panel_request_count() const noexcept { return panel_request_count_; }
 
 		const std::optional<transport::ConfirmationDecisionOutcome>& last_decision_outcome() const
 		{
@@ -1001,7 +1025,9 @@ namespace sesh_ai::entry {
 		transport::ConfirmationCoordinator<OutboundEnvelopeType>& confirmation_coordinator_;
 		OutboundQueue& outbound_queue_;
 		MessageReader read_message_;
+		ui::PanelSignInReceiver* panel_sign_in_receiver_;
 
+		std::size_t panel_request_count_ = 0;
 		std::size_t queued_message_count_ = 0;
 		std::size_t refused_message_count_ = 0;
 		std::size_t unparseable_message_count_ = 0;
@@ -1097,6 +1123,12 @@ namespace sesh_ai::entry {
 			typename Sink::MessageReader read_bridge_message;
 			typename UiHostScriptDownloadRouter<InboundEnvelopeType, JsonValue>::PayloadSerialiser
 				serialise_script_download_payload;
+
+			// The main thread's end of sign-in (task 44.1): the bridge validator, the two
+			// posts to the Network Worker inbox, the log, and the setting problems. Each
+			// member may be empty, and fails safe. Production fills them through
+			// `main_thread_sign_in_dependencies_posting_to` (task 45.2).
+			ui::MainThreadSignInDependencies sign_in;
 		};
 
 		// `read_request` and `write_result` are fx, item, and track_state's overload
@@ -1112,9 +1144,18 @@ namespace sesh_ai::entry {
 			dispatcher_sink_{
 				confirmation_coordinator_,
 				dependencies.outbound_queue,
-				std::move(dependencies.read_bridge_message)
+				std::move(dependencies.read_bridge_message),
+				&main_thread_sign_in_
 			},
 			ui_host_{deferred_browser_host_, dispatcher_sink_},
+			sign_in_slot_{dependencies.request_ui_state_publication},
+			main_thread_sign_in_{
+				sign_in_slot_,
+				ui_host_,
+				panel_browser_presence_,
+				std::move(dependencies.sign_in),
+				dependencies.request_ui_state_publication
+			},
 			confirmation_presenter_{ui_host_},
 			confirmation_coordinator_{confirmation_presenter_, dependencies.outbound_queue},
 			connection_state_presenter_{std::move(dependencies.request_ui_state_publication)},
@@ -1175,10 +1216,29 @@ namespace sesh_ai::entry {
 		}
 
 		// `MainThreadDispatcher::UiStatePublisher`'s slot (requirement 2.3).
+		//
+		// The Sign-in slot is drained in the same step, after the connection status.
 		std::function<void()> ui_state_publisher()
 		{
-			return [this] { ui_state_publisher_.publish(); };
+			return [this] {
+				ui_state_publisher_.publish();
+				main_thread_sign_in_.publish();
+			};
 		}
+
+		// The Network Worker writes here, and the Login Page Presenter writes through it
+		// (`entry/network_worker_composition.h` hands it to both).
+		ui::SignInSlot& sign_in_slot() { return sign_in_slot_; }
+
+		// What the Login Page Presenter reads. Set through
+		// `main_thread_sign_in().observe_panel_browser_presence`, which the panel's
+		// browser host is given as its presence observer.
+		ui::PanelBrowserPresence& panel_browser_presence() { return panel_browser_presence_; }
+
+		// The main thread's end of sign-in: the `panel:sign_in` gate, the automatic
+		// sign-in, and where intercepted redirects and page loads are reported.
+		ui::MainThreadSignIn& main_thread_sign_in() { return main_thread_sign_in_; }
+		const ui::MainThreadSignIn& main_thread_sign_in() const { return main_thread_sign_in_; }
 
 		// What `make_panel_browser_creator` binds the CEF-backed host into, and what
 		// the UI Host publishes through until it does.
@@ -1197,6 +1257,14 @@ namespace sesh_ai::entry {
 		context::ProjectContextBuilder<JsonValue, OutboundEnvelopeType>& project_context_builder()
 		{
 			return project_context_builder_;
+		}
+
+		// What the Transport Client is given as its `ProjectContextSnapshotPublisher`
+		// (task 44.2). The Network Worker sets it on connect, and the tick's requested
+		// work exchanges it and publishes one snapshot (requirement 29.7).
+		context::ProjectContextSnapshotRequestFlag& project_context_snapshot_request()
+		{
+			return project_context_snapshot_request_;
 		}
 
 		ui::StreamPresenter& stream_presenter() { return stream_presenter_; }
@@ -1254,9 +1322,19 @@ namespace sesh_ai::entry {
 		// The alternative was a settable coordinator on the sink, which trades a
 		// documented one-line ordering constraint for a slot that is empty at runtime
 		// and has to be checked on every message.
+		//
+		// The sink also holds `main_thread_sign_in_`, declared below it, for the same
+		// reason and with the same guarantee: only a message from the browser reads
+		// through it.
 		Sink dispatcher_sink_;
 
 		ui::UiHost ui_host_;
+
+		// Sign-in on the main thread (task 44.1). After the UI Host, which the wiring
+		// navigates and publishes through.
+		ui::SignInSlot sign_in_slot_;
+		ui::PanelBrowserPresence panel_browser_presence_;
+		ui::MainThreadSignIn main_thread_sign_in_;
 
 		ui::StreamPresenter stream_presenter_;
 		ui::BridgeConfirmationPresenter confirmation_presenter_;
@@ -1266,6 +1344,10 @@ namespace sesh_ai::entry {
 
 		// ---- the DAW half ----
 		context::ProjectContextBuilder<JsonValue, OutboundEnvelopeType> project_context_builder_;
+
+		// Set on the Network Worker, taken by the tick. Holds no reference.
+		context::ProjectContextSnapshotRequestFlag project_context_snapshot_request_;
+
 		transport::TransportHandler<OutboundEnvelopeType> transport_handler_;
 
 		daw::tool_handler_registry<JsonValue> tool_handler_registry_;

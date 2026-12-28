@@ -3,6 +3,7 @@ import { createRoot } from 'react-dom/client';
 
 import App from './App';
 import './i18n';
+import './styles/brand-tokens.css';
 
 const rootElement = document.getElementById('root');
 

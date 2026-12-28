@@ -1,10 +1,12 @@
 // What the Network Worker inbox carries, and the inbox type itself.
 //
 // One alternative per row of the design's inbox table, plus the certificate refused
-// item task 41.1 adds. Each is posted by exactly one kind of thread:
+// item task 41.1 adds and the two envelope log items task 40.2 adds. Each is posted by
+// exactly one kind of thread:
 //
 //   Socket.IO io thread   socket connected, socket disconnected, handshake rejected,
-//                         inbound envelope text, certificate refused
+//                         inbound envelope text, certificate refused, outbound
+//                         envelope dropped, inbound envelope refused
 //   Main thread           outbound envelope, begin sign-in, sign out, redirect
 //                         observed, and shut down at teardown step two
 //   CEF UI thread         token exchange completion
@@ -25,8 +27,10 @@
 #include <auth/token_manager.h>
 #include <transport/envelope.h>
 #include <transport/network_worker_inbox.h>
+#include <transport/socket_message_conversion.h>
 
 #include <cstdint>
+#include <optional>
 #include <string>
 #include <variant>
 
@@ -89,6 +93,27 @@ namespace sesh_ai::transport {
 		std::string log_line;
 	};
 
+	// An outbound envelope the io thread did not emit (task 40.2). The worker writes
+	// `describe_outbound_envelope_dropped` to the log, for the same reason as the
+	// certificate refused item: the io thread cannot reach the log.
+	//
+	// `conversion_refusal` is empty when the socket was not connected by the time the
+	// send reached the io thread (requirement 29.6), and set when the encoded text could
+	// not be turned into a Socket.IO message tree. `envelope_type` is the type of an
+	// envelope the worker already encoded and validated, so it is safe to log.
+	struct OutboundEnvelopeDroppedItem {
+		std::string envelope_type;
+		std::optional<SocketMessageConversionRefusal> conversion_refusal;
+	};
+
+	// An `envelope` event whose message tree could not be turned into text, so there
+	// is no text to post (requirement 29.4). The worker writes
+	// `describe_inbound_envelope_refused` to the log. The item carries the reason and
+	// nothing the server sent.
+	struct InboundEnvelopeRefusedItem {
+		SocketMessageConversionRefusal conversion_refusal = SocketMessageConversionRefusal::conversion_failed;
+	};
+
 	// Teardown step two. Posting it closes the inbox (see transport/network_worker_inbox.h).
 	struct ShutDownItem {};
 
@@ -103,6 +128,8 @@ namespace sesh_ai::transport {
 		RedirectObservedItem,
 		TokenExchangeCompletionItem,
 		CertificateRefusedItem,
+		OutboundEnvelopeDroppedItem,
+		InboundEnvelopeRefusedItem,
 		ShutDownItem>;
 
 	struct ShutDownClosesInbox {

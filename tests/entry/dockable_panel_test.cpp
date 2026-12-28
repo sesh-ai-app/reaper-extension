@@ -223,6 +223,11 @@ namespace {
 				return true;
 			};
 
+			teardown.stop_network_worker = [this] {
+				call_log.emplace_back("stop network worker");
+				return true;
+			};
+
 			teardown.destroy_queues = [this] {
 				call_log.emplace_back("destroy queues");
 				return true;
@@ -469,6 +474,7 @@ TEST_CASE("teardown shuts cef down inside a docked window, then undocks it, then
 
 	CHECK(calls_after(fixture.call_log, after_open) == CallLog{
 		"unregister timer",
+		"stop network worker",
 		"destroy queues",
 		"shut down cef with the window alive and docked",
 		"unregister dockable panel",

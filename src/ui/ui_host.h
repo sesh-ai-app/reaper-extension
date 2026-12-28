@@ -95,15 +95,16 @@
 // ---------------------------------------------------------------------------
 // Teardown order is load-bearing, and this component owns one step of it
 //
-// Requirement 1.2 and task 17.1 fix the order: unregister the timer, destroy the
-// queues, shut down CEF, close the Socket.IO connection, exit. Out of order, REAPER
-// crashes on quit, which producers report as Sesh losing their session.
+// Requirement 1.2 fixes the order, as task 45.1 revised it: unregister the timer, stop
+// the Network Worker, destroy the queues and the dispatcher, shut down CEF, exit. Out of
+// order, REAPER crashes on quit, which producers report as Sesh losing their session.
 //
-// CEF third is not arbitrary. Shutting it down while the timer is still registered
+// CEF fourth is not arbitrary. Shutting it down while the timer is still registered
 // leaves a tick that can publish into a browser that is going away; shutting it down
-// while the queues still hold envelopes leaves work whose only destination is gone. And
-// it has to happen before the process exits on all three platforms, because CEF's
-// helper processes outlive an abrupt exit.
+// while the Network Worker runs leaves a token exchange waiting on a CEF callback that
+// will never come; shutting it down while the queues still hold envelopes leaves work
+// whose only destination is gone. And it has to happen before the process exits on all
+// three platforms, because CEF's helper processes outlive an abrupt exit.
 //
 // `ShutdownSequence` makes that order a value rather than a comment. `UiHost::shut_down`
 // claims its step from the sequence *before* it touches CEF, and refuses when the step
@@ -114,7 +115,7 @@
 // to refuse on it. It now lives in `entry/shutdown_sequence.h`, with the plugin entry
 // that drives it end to end — the move this comment used to describe as pending. It was
 // a rename: `sesh_ai::ui::ShutdownSequence` still names the same type, and this
-// component still owns exactly the third step.
+// component still owns exactly the CEF step, now the fourth.
 //
 // ---------------------------------------------------------------------------
 // The platform-specific work is configuration, so it is data
@@ -1389,7 +1390,7 @@ namespace sesh_ai::ui {
 		virtual void close_browser() = 0;
 
 		// Completes CEF's shutdown. Must happen before the process exits, and after the
-		// timer and the queues are gone. See ShutdownSequence.
+		// timer, the Network Worker, and the queues are gone. See ShutdownSequence.
 		virtual void shut_down_cef() = 0;
 	};
 
@@ -1566,6 +1567,7 @@ namespace sesh_ai::ui {
 			}
 
 			browser_created_ = true;
+			application_entry_point_ = application_entry_point;
 			loaded_page_url_ = application_entry_point.value();
 			showing_sign_in_page_ = false;
 
@@ -1774,6 +1776,13 @@ namespace sesh_ai::ui {
 		bool cef_shut_down() const noexcept { return cef_shut_down_; }
 		bool showing_sign_in_page() const noexcept { return showing_sign_in_page_; }
 		const std::string& loaded_page_url() const noexcept { return loaded_page_url_; }
+
+		// The page `create_browser` loaded, which is where `return_to_application` goes
+		// back to. Empty until a browser was created. Kept here so the main thread's
+		// sign-in wiring (`ui/main_thread_sign_in.h`) returns to the same page without
+		// building the URL a second time.
+		const LocalAssetUrl& application_entry_point() const noexcept { return application_entry_point_; }
+
 		std::size_t published_message_count() const noexcept { return published_message_count_; }
 		std::size_t received_message_count() const noexcept { return received_message_count_; }
 
@@ -1790,6 +1799,7 @@ namespace sesh_ai::ui {
 		bool browser_created_ = false;
 		bool cef_shut_down_ = false;
 		bool showing_sign_in_page_ = false;
+		LocalAssetUrl application_entry_point_;
 		std::string loaded_page_url_;
 		std::size_t published_message_count_ = 0;
 		std::size_t received_message_count_ = 0;

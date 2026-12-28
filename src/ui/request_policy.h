@@ -29,6 +29,8 @@
 // a navigation that both callbacks see is handed off once, by the navigation decision.
 // The refusal reasons are fixed text and never carry the URL, because the URL carries
 // the authorization code and is never logged.
+#ifndef SESH_AI_UI_REQUEST_POLICY_H
+#define SESH_AI_UI_REQUEST_POLICY_H
 #include <optional>
 #include <string>
 #include <string_view>
@@ -114,4 +116,41 @@ namespace sesh_ai::ui {
 		}
 		return evaluate_resource_request(request.requesting_page_url, request.requested_url);
 	}
+	// Which page counts as the requesting page for `ResourceRequestDescription`, from
+	// what CEF reports about the frame (task 43.2).
+	//
+	// A frame's URL is the page that is asking for a resource, except while the frame is
+	// itself being navigated, when its URL is still the page it is leaving:
+	//
+	//   - A subresource (any request that is not a navigation) is asked for by the page
+	//     in its own frame.
+	//   - A subframe navigation is asked for by the page that embeds the subframe, its
+	//     parent frame.
+	//   - A main-frame navigation has no embedding page, so the page that will occupy the
+	//     frame is judged on its own. The panel moves between its `file://` application
+	//     and the https login page in both directions (`navigate_to_sign_in`,
+	//     `return_to_application`), and judging the target against the page being left
+	//     would refuse both. Which top-level pages the panel shows is decided by
+	//     `UiHost`, which only navigates to an absolute https URL or the application's
+	//     own page, and the sign-in redirect is caught by the navigation decision before
+	//     this one is reached. A plaintext main-frame target is still refused here.
+	struct ResourceRequestFrameReport {
+		bool is_navigation = false;
+		ResourceRequestFrame frame = ResourceRequestFrame::main_frame;
+		std::string_view frame_url;
+		std::string_view parent_frame_url;
+	};
+	inline std::string_view requesting_page_url_for(
+		const ResourceRequestFrameReport& report,
+		std::string_view requested_url)
+	{
+		if (!report.is_navigation) {
+			return report.frame_url;
+		}
+		if (report.frame == ResourceRequestFrame::subframe) {
+			return report.parent_frame_url;
+		}
+		return requested_url;
+	}
 }
+#endif

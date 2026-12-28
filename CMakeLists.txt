@@ -463,6 +463,11 @@ endif()
 # helper name above: the Catch2 suite is handed it and asserts the two agree.
 set(SESH_AI_APPLICATION_ASSET_DIRECTORY_NAME "sesh_ai_ui")
 
+# The directory the vendored schema bundle is placed and installed as, beside the
+# extension binary (task 45.2). The other half is `schema_bundle_directory_name` in
+# src/entry/schema_bundle_directory.h, and the suite asserts the two agree.
+set(SESH_AI_SCHEMA_BUNDLE_DIRECTORY_NAME "sesh_ai_schemas")
+
 message(STATUS "Sesh AI extension: configuring for ${SESH_AI_PLATFORM_NAME}")
 message(STATUS "Sesh AI extension: output name ${SESH_AI_EXTENSION_OUTPUT_NAME}${SESH_AI_EXTENSION_SUFFIX}")
 
@@ -1954,6 +1959,18 @@ else()
 		PROPERTIES INCLUDE_DIRECTORIES "$<TARGET_PROPERTY:OpenSSL::SSL,INTERFACE_INCLUDE_DIRECTORIES>"
 	)
 
+	# The io_context the Socket.IO client runs on (task 40.2). socket_io_executor.cpp
+	# is the one extension source that includes asio, so it alone gets the asio tree
+	# fetched above and the definition the library is built with. asio 1.11 names
+	# std::result_of, which C++20 removed and this target compiles as C++20, so the
+	# libc++ and MSVC switches that keep it are set for this file only. libstdc++ still
+	# declares it in C++20 and needs neither.
+	set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/src/transport/socket_io_executor.cpp"
+		PROPERTIES
+			INCLUDE_DIRECTORIES "${sesh_ai_asio_SOURCE_DIR}/asio/include"
+			COMPILE_DEFINITIONS "ASIO_STANDALONE;_LIBCPP_ENABLE_CXX20_REMOVED_TYPE_TRAITS;_HAS_DEPRECATED_RESULT_OF=1;_SILENCE_CXX17_RESULT_OF_DEPRECATION_WARNING"
+	)
+
 	if(SESH_AI_PLATFORM_MACOS)
 		target_link_libraries(sesh_ai_extension PRIVATE "-framework Security" "-framework CoreFoundation")
 	elseif(SESH_AI_PLATFORM_WINDOWS)
@@ -2088,6 +2105,20 @@ else()
 	# it has no business being produced from files that failed verification. The
 	# verification target is already in ALL; this orders it before the compile.
 	add_dependencies(sesh_ai_extension sesh_ai_verify_schema_bundle)
+
+	# The bundle beside the binary, as sesh_ai_schemas/ (task 45.2). The Envelope Codec
+	# and the sign-in gate load it when the extension loads
+	# (src/entry/schema_bundle_directory.h), so a development build finds it in bin/ the
+	# way an installed one finds it in UserPlugins. Copied from the directory the
+	# verification target checked, after every link; the install rules install the same
+	# files. The name is SESH_AI_SCHEMA_BUNDLE_DIRECTORY_NAME, set above.
+	add_custom_command(TARGET sesh_ai_extension POST_BUILD
+		COMMAND "${CMAKE_COMMAND}" -E copy_directory
+			"${SESH_AI_SCHEMA_DIRECTORY}"
+			"$<TARGET_FILE_DIR:sesh_ai_extension>/${SESH_AI_SCHEMA_BUNDLE_DIRECTORY_NAME}"
+		COMMENT "Placing the vendored schema bundle beside the extension binary"
+		VERBATIM
+	)
 
 	message(STATUS "Sesh AI extension: shared library target sesh_ai_extension configured")
 endif()
@@ -2231,17 +2262,19 @@ endfunction()
 #            Chromium Embedded Framework.framework/
 #            Sesh AI Helper.app/, and the (Alerts), (GPU), (Plugin) and (Renderer) ones
 #            sesh_ai_ui/
+#            sesh_ai_schemas/
 #
 #   Windows  reaper_sesh_ai.dll, sesh_ai_cef_helper.exe, libcef.dll and the rest of
 #            CEF_BINARY_FILES, CEF_RESOURCE_FILES (the .pak files, icudtl.dat,
-#            locales/ trimmed to SESH_AI_CEF_KEPT_LOCALES), sesh_ai_ui/
+#            locales/ trimmed to SESH_AI_CEF_KEPT_LOCALES), sesh_ai_ui/, sesh_ai_schemas/
 #
 #   Linux    reaper_sesh_ai.so, sesh_ai_cef_helper, libcef.so and the rest of
 #            CEF_BINARY_FILES including chrome-sandbox, CEF_RESOURCE_FILES with locales/
-#            trimmed the same way, sesh_ai_ui/
+#            trimmed the same way, sesh_ai_ui/, sesh_ai_schemas/
 #
-# The build produces the same layout in bin/, so a development build resolves end to end
-# with nothing but sesh_ai_ui/ missing. Task 27.1's install rules install from here.
+# The build produces the same layout in bin/, sesh_ai_schemas/ included, so a development
+# build resolves end to end with nothing but sesh_ai_ui/ missing. Task 27.1's install
+# rules install from here.
 #
 # Why each piece is where it is:
 #
@@ -2750,15 +2783,16 @@ endif()
 #            SESH_AI_CEF_KEPT_LOCALES
 #            Sesh AI Helper.app/, and the (Alerts), (GPU), (Plugin) and (Renderer) ones
 #            sesh_ai_ui/
+#            sesh_ai_schemas/
 #            sesh_ai_licenses/
 #
 #   Windows  reaper_sesh_ai.dll, sesh_ai_cef_helper.exe, CEF_BINARY_FILES,
 #            CEF_RESOURCE_FILES with locales/ trimmed to SESH_AI_CEF_KEPT_LOCALES,
-#            sesh_ai_ui/, sesh_ai_licenses/
+#            sesh_ai_ui/, sesh_ai_schemas/, sesh_ai_licenses/
 #
 #   Linux    reaper_sesh_ai.so, sesh_ai_cef_helper, CEF_BINARY_FILES including
 #            chrome-sandbox, CEF_RESOURCE_FILES with locales/ trimmed to
-#            SESH_AI_CEF_KEPT_LOCALES, sesh_ai_ui/, sesh_ai_licenses/
+#            SESH_AI_CEF_KEPT_LOCALES, sesh_ai_ui/, sesh_ai_schemas/, sesh_ai_licenses/
 #
 # What does not ship: the Windows import library (below, with the extension binary),
 # the Vite source map (with the chat panel's files), and this repository's SECURITY.md
@@ -2850,6 +2884,19 @@ if(TARGET sesh_ai_extension)
 		DESTINATION "${SESH_AI_APPLICATION_ASSET_DIRECTORY_NAME}"
 		PATTERN "*.map" EXCLUDE
 		PATTERN "${SESH_AI_UI_BUNDLED_PACKAGE_NOTICES_FILE_NAME}" EXCLUDE
+	)
+
+	# -----------------------------------------------------------------------
+	# The vendored schema bundle (task 45.2, requirement 20.1)
+	#
+	# The extension validates every envelope, and the two sign-in bridge messages,
+	# against these files at run time, and loads them from sesh_ai_schemas/ beside its
+	# binary (src/entry/schema_bundle_directory.h). Installed from the repository's
+	# schemas/, which the build verified against MANIFEST.json, so what ships is what was
+	# checked. The manifest ships too: it is what the extension looks for.
+	# -----------------------------------------------------------------------
+	install(DIRECTORY "${SESH_AI_SCHEMA_DIRECTORY}/"
+		DESTINATION "${SESH_AI_SCHEMA_BUNDLE_DIRECTORY_NAME}"
 	)
 
 	# -----------------------------------------------------------------------

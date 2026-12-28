@@ -1,0 +1,103 @@
+/*
+ * The sign-in panel. Colors and fonts come from the `--sesh-*` tokens in
+ * `../styles/brand-tokens.css` (branding/Sesh-AI-Branding-v0.2.md, section 3), and nothing
+ * here loads from the network. The fallbacks after each `var()` are the same token values,
+ * so the panel still reads correctly when rendered without the token sheet, as in tests.
+ *
+ * Status is never carried by color alone (guide section 3): every state has its own text.
+ */
+.sign-in-panel {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 0.5rem 0.75rem;
+	padding: 0.625rem 0.75rem;
+	border: 1px solid var(--sesh-border, #393740);
+	border-radius: 6px;
+	background: var(--sesh-surface, #24232b);
+	color: var(--sesh-text, #e6e4e9);
+	font-family: var(--sesh-font-ui, system-ui, sans-serif);
+	font-size: 0.875rem;
+}
+
+.sign-in-panel p,
+.sign-in-panel ul {
+	margin: 0;
+}
+
+.sign-in-panel--signedIn,
+.sign-in-panel--refreshing {
+	border-left: 3px solid var(--sesh-green, #4caf50);
+}
+
+.sign-in-panel--awaitingSignIn,
+.sign-in-panel--exchangingCode {
+	border-left: 3px solid var(--sesh-eggplant, #83718e);
+}
+
+.sign-in-panel--failed,
+.sign-in-panel--notConfigured {
+	border-color: var(--sesh-eggplant, #83718e);
+}
+
+.sign-in-panel--notConfigured {
+	flex-direction: column;
+	align-items: stretch;
+}
+
+.sign-in-panel__heading {
+	margin: 0;
+	font-size: 0.9375rem;
+	font-weight: 600;
+}
+
+.sign-in-panel__explanation,
+.sign-in-panel__failure-reason {
+	color: var(--sesh-text-muted, #a9a4af);
+}
+
+.sign-in-panel__problems {
+	padding-left: 1.25rem;
+}
+
+.sign-in-panel__problem + .sign-in-panel__problem {
+	margin-top: 0.25rem;
+}
+
+.sign-in-panel__setting-name {
+	font-family: var(--sesh-font-mono, ui-monospace, monospace);
+	color: var(--sesh-text, #e6e4e9);
+}
+
+/* The guide's filled primary action: green with dark text, which keeps the contrast. */
+.sign-in-panel__button {
+	padding: 0.375rem 0.875rem;
+	border: 1px solid var(--sesh-green, #4caf50);
+	border-radius: 6px;
+	background: var(--sesh-green, #4caf50);
+	color: var(--sesh-bg, #151519);
+	font: inherit;
+	font-weight: 600;
+	cursor: pointer;
+}
+
+.sign-in-panel__button:hover:not(:disabled) {
+	filter: brightness(1.08);
+}
+
+.sign-in-panel__button:focus-visible {
+	outline: 2px solid var(--sesh-text, #e6e4e9);
+	outline-offset: 2px;
+}
+
+.sign-in-panel__button:disabled {
+	border-color: var(--sesh-border, #393740);
+	background: transparent;
+	color: var(--sesh-text-muted, #a9a4af);
+	cursor: default;
+}
+
+.sign-in-panel__send-refused {
+	flex-basis: 100%;
+	color: var(--sesh-text, #e6e4e9);
+}

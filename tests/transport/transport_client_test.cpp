@@ -55,6 +55,7 @@ using sesh_ai::transport::HandshakeAuth;
 using sesh_ai::transport::ProjectContextSnapshotPublisher;
 using sesh_ai::transport::SecureEndpoint;
 using sesh_ai::transport::SocketConnection;
+using sesh_ai::transport::SocketMessageConversionRefusal;
 using sesh_ai::transport::TransportClient;
 using sesh_ai::transport::attempt_after;
 using sesh_ai::transport::classify_handshake_rejection;
@@ -62,6 +63,11 @@ using sesh_ai::transport::connection_state;
 using sesh_ai::transport::connection_status;
 using sesh_ai::transport::decide_after_handshake_rejection;
 using sesh_ai::transport::describe_certificate_refusal;
+using sesh_ai::transport::describe_inbound_envelope_refused;
+using sesh_ai::transport::describe_outbound_envelope_dropped;
+using sesh_ai::transport::describe_socket_message_conversion_refusal;
+using sesh_ai::transport::envelope_event_name;
+using sesh_ai::transport::envelope_send_outcome;
 using sesh_ai::transport::extension_client_type;
 using sesh_ai::transport::handshake_attempt;
 using sesh_ai::transport::handshake_auth_client_type_field;
@@ -122,6 +128,15 @@ namespace {
 				transport_client->on_disconnected();
 			}
 		}
+
+		void send_envelope(std::string envelope_type, std::string envelope_text) override
+		{
+			sent_envelope_types.push_back(std::move(envelope_type));
+			sent_envelope_texts.push_back(std::move(envelope_text));
+		}
+
+		std::vector<std::string> sent_envelope_types;
+		std::vector<std::string> sent_envelope_texts;
 
 		TransportClient* transport_client = nullptr;
 		bool refuse_to_open = false;
@@ -946,4 +961,118 @@ TEST_CASE("shutting down stops every automatic path for good", "[transport][tran
 
 	CHECK(harness.client.handshake_count() == handshakes_before);
 	CHECK(harness.client.state() == connection_state::disconnected);
+}
+
+// ---------------------------------------------------------------------------
+// Requirements 29.1 and 29.6 — envelopes through the socket (task 40.2)
+// ---------------------------------------------------------------------------
+
+TEST_CASE("the envelope event name is the server's", "[transport][transport_client]")
+{
+	// `ENVELOPE_EVENT_NAME` in server/mcp-server/src/components/socket-io-manager.js.
+	CHECK(envelope_event_name == "envelope");
+}
+
+TEST_CASE("an envelope sent while connected is handed to the socket unchanged", "[transport][transport_client]")
+{
+	ClientHarness harness;
+
+	harness.connect_successfully();
+
+	CHECK(harness.client.send_envelope("state:prompt", R"({"type":"state:prompt"})")
+		== envelope_send_outcome::handed_to_socket);
+
+	REQUIRE(harness.socket_connection.sent_envelope_types.size() == 1);
+	CHECK(harness.socket_connection.sent_envelope_types.front() == "state:prompt");
+	CHECK(harness.socket_connection.sent_envelope_texts.front() == R"({"type":"state:prompt"})");
+}
+
+TEST_CASE("an envelope sent while not connected is dropped and never sent after reconnecting", "[transport][transport_client]")
+{
+	ClientHarness harness;
+
+	SECTION("before any connection")
+	{
+		CHECK(harness.client.send_envelope("state:prompt", "{}")
+			== envelope_send_outcome::dropped_while_not_connected);
+	}
+
+	SECTION("while the first handshake is in flight")
+	{
+		REQUIRE(harness.client.connect());
+		REQUIRE(harness.client.state() == connection_state::reconnecting);
+
+		CHECK(harness.client.send_envelope("state:prompt", "{}")
+			== envelope_send_outcome::dropped_while_not_connected);
+	}
+
+	SECTION("while a reconnection is pending")
+	{
+		harness.connect_successfully();
+		harness.client.on_disconnected();
+		REQUIRE(harness.client.state() == connection_state::reconnecting);
+
+		CHECK(harness.client.send_envelope("state:prompt", "{}")
+			== envelope_send_outcome::dropped_while_not_connected);
+	}
+
+	SECTION("while holding for a session conflict")
+	{
+		REQUIRE(harness.client.connect());
+		harness.client.on_handshake_rejected("duplicate_client_type");
+		REQUIRE(harness.client.state() == connection_state::disconnected);
+
+		CHECK(harness.client.send_envelope("state:prompt", "{}")
+			== envelope_send_outcome::dropped_while_not_connected);
+	}
+
+	// Nothing was kept, so a later connection carries nothing from before it.
+	harness.client.reconnect_at_producer_request();
+	harness.client.on_connected();
+	REQUIRE(harness.client.state() == connection_state::connected);
+
+	CHECK(harness.socket_connection.sent_envelope_types.empty());
+}
+
+TEST_CASE("an envelope sent after shutting down is dropped", "[transport][transport_client]")
+{
+	ClientHarness harness;
+
+	harness.connect_successfully();
+	harness.client.shut_down();
+
+	CHECK(harness.client.send_envelope("state:prompt", "{}")
+		== envelope_send_outcome::dropped_while_not_connected);
+	CHECK(harness.socket_connection.sent_envelope_types.empty());
+}
+
+TEST_CASE("a dropped outbound envelope is one line naming its type", "[transport][transport_client]")
+{
+	const std::string not_connected = describe_outbound_envelope_dropped("state:prompt", std::nullopt);
+
+	CHECK(not_connected.find("state:prompt") != std::string::npos);
+	CHECK(not_connected.find("not connected") != std::string::npos);
+	CHECK(not_connected.find('\n') == std::string::npos);
+
+	const std::string not_convertible = describe_outbound_envelope_dropped(
+		"tool:result",
+		SocketMessageConversionRefusal::too_deep
+	);
+
+	CHECK(not_convertible.find("tool:result") != std::string::npos);
+	CHECK(not_convertible.find(
+		std::string{describe_socket_message_conversion_refusal(SocketMessageConversionRefusal::too_deep)}
+	) != std::string::npos);
+	CHECK(not_convertible.find('\n') == std::string::npos);
+}
+
+TEST_CASE("a refused inbound envelope is one line naming the reason", "[transport][transport_client]")
+{
+	const std::string line = describe_inbound_envelope_refused(SocketMessageConversionRefusal::binary_value);
+
+	CHECK(line.rfind("Refused an inbound envelope: ", 0) == 0);
+	CHECK(line.find(
+		std::string{describe_socket_message_conversion_refusal(SocketMessageConversionRefusal::binary_value)}
+	) != std::string::npos);
+	CHECK(line.find('\n') == std::string::npos);
 }

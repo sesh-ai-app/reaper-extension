@@ -70,7 +70,9 @@
 // but it is not a protocol payload and never goes onto the outbound queue. The main
 // thread validates it against `bridge-messages/panel-sign-in.schema.json` and gates it
 // on the sign-in state (requirement 30.7). Handed to `read_inbound_bridge_message`, it
-// would be read as a prompt and refused for lacking `promptText`.
+// would be read as a prompt and refused for lacking `promptText`, so
+// `BridgeMessageDispatcherSink` routes every `panel:` name to `ui/main_thread_sign_in.h`
+// before this parser is called.
 
 #ifndef SESH_AI_UI_BRIDGE_PARSING_H
 #define SESH_AI_UI_BRIDGE_PARSING_H

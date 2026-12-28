@@ -40,6 +40,23 @@
 		"signInAgain": "サインインが無効になりました。再接続するには、もう一度サインインしてください。",
 		"failedAttempts": "前回の接続以降に失敗した試行: {{attempts}}"
 	},
+	"signIn": {
+		"regionLabel": "サインイン",
+		"signedOut": "サインインしていません。",
+		"failed": "サインインが完了しませんでした。",
+		"failureReasonLabel": "理由:",
+		"inProgress": "サインイン中です。",
+		"signedIn": "サインイン済みです。",
+		"signInButton": "サインイン",
+		"sendRefused": "パネルが拡張機能に接続できなかったため、サインインは開始されていません。もう一度お試しください。",
+		"notConfigured": {
+			"heading": "Sesh AI が設定されていません",
+			"explanation": "これらの設定を修正するまで、サインインと接続は行われません。環境変数または Sesh AI の設定ファイルで設定してから、REAPER を再起動してください。",
+			"missing": "<settingName>{{setting}}</settingName> が設定されていません。",
+			"invalid": "<settingName>{{setting}}</settingName> が無効です。",
+			"malformedSettingsFile": "設定ファイルの形式が正しくないため、その値は一つも使用されていません。"
+		}
+	},
 	"streamError": {
 		"heading": "問題が発生しました",
 		"dismiss": "閉じる",

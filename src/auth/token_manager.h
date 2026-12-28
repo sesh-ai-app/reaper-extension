@@ -777,6 +777,21 @@ namespace sesh_ai::auth
 			return std::chrono::duration_cast<std::chrono::seconds>(*refresh_at_ - now);
 		}
 
+		// When the next scheduled refresh attempt is due, exactly, or empty when none is
+		// scheduled: not signed in, or no refresh token. This is the time the Network Worker
+		// wakes at (requirement 29.3). `time_until_refresh_due` cannot serve it, because it
+		// rounds down to whole seconds and reads zero both when a refresh is due and when
+		// none is scheduled.
+		std::optional<steady_clock::time_point> scheduled_refresh_time() const
+		{
+			if (state_ != authentication_state::signed_in || refresh_token_.empty())
+			{
+				return std::nullopt;
+			}
+
+			return refresh_at_;
+		}
+
 		// The lifetime the authorization server reported for the current access token.
 		std::chrono::seconds access_token_lifetime() const { return access_token_lifetime_; }
 

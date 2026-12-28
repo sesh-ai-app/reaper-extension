@@ -40,6 +40,23 @@
 		"signInAgain": "Your sign-in is no longer valid. Sign in again to reconnect.",
 		"failedAttempts": "Failed attempts since the last connection: {{attempts}}"
 	},
+	"signIn": {
+		"regionLabel": "Sign-in",
+		"signedOut": "You are not signed in.",
+		"failed": "Sign-in did not complete.",
+		"failureReasonLabel": "Reason:",
+		"inProgress": "Signing in.",
+		"signedIn": "Signed in.",
+		"signInButton": "Sign in",
+		"sendRefused": "The panel could not reach the extension, so sign-in did not start. Try again.",
+		"notConfigured": {
+			"heading": "Sesh AI is not configured",
+			"explanation": "Sign-in and the connection stay off until these settings are fixed. Set them as environment variables or in the Sesh AI settings file, then restart REAPER.",
+			"missing": "<settingName>{{setting}}</settingName> is missing.",
+			"invalid": "<settingName>{{setting}}</settingName> is invalid.",
+			"malformedSettingsFile": "The settings file is malformed, so none of its values were used."
+		}
+	},
 	"streamError": {
 		"heading": "Something went wrong",
 		"dismiss": "Dismiss",

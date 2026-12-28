@@ -40,6 +40,23 @@
 		"signInAgain": "Tu acceso ya no es válido. Vuelve a iniciar sesión para reconectar.",
 		"failedAttempts": "Intentos fallidos desde la última conexión: {{attempts}}"
 	},
+	"signIn": {
+		"regionLabel": "Inicio de sesión",
+		"signedOut": "No has iniciado sesión.",
+		"failed": "El inicio de sesión no se completó.",
+		"failureReasonLabel": "Motivo:",
+		"inProgress": "Iniciando sesión.",
+		"signedIn": "Sesión iniciada.",
+		"signInButton": "Iniciar sesión",
+		"sendRefused": "El panel no pudo comunicarse con la extensión, así que no se inició la sesión. Inténtalo de nuevo.",
+		"notConfigured": {
+			"heading": "Sesh AI no está configurado",
+			"explanation": "El inicio de sesión y la conexión seguirán desactivados hasta que se corrijan estos ajustes. Defínelos como variables de entorno o en el archivo de ajustes de Sesh AI y reinicia REAPER.",
+			"missing": "Falta <settingName>{{setting}}</settingName>.",
+			"invalid": "<settingName>{{setting}}</settingName> no es válido.",
+			"malformedSettingsFile": "El archivo de ajustes está mal formado, así que no se usó ninguno de sus valores."
+		}
+	},
 	"streamError": {
 		"heading": "Algo ha ido mal",
 		"dismiss": "Cerrar",

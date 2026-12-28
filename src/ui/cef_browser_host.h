@@ -47,6 +47,7 @@
 #ifndef SESH_AI_UI_CEF_BROWSER_HOST_H
 #define SESH_AI_UI_CEF_BROWSER_HOST_H
 
+#include <auth/secret_string.h>
 #include <ui/ui_host.h>
 
 #include <functional>
@@ -93,8 +94,14 @@ namespace sesh_ai::ui {
 		// CEF's `locales` directory. Empty for the same reasons.
 		std::string locales_directory;
 
-		// Where Chromium may write its cache. Under REAPER's own resource path, so an
-		// uninstall takes it with it.
+		// Where Chromium would keep its profile on disk. Deliberately left empty on every
+		// platform, which CEF treats as an in-memory profile (requirements 17.7, 26.7). A
+		// profile on disk would keep the managed login page's session cookies across
+		// launches, so a launch could sign in without the producer, against 17.7's fresh
+		// sign-in on every launch, and it would put credential-adjacent material on disk,
+		// against 17.4. The cost is that the React assets are read from `file://` again on
+		// each launch, which is negligible. Kept as a field so the decision is visible
+		// where the other paths are, and so `initialize_cef` has one place that reads it.
 		std::string cache_path;
 
 		// Linux only: the setuid sandbox helper. Nothing reads it, because CEF has no
@@ -145,8 +152,10 @@ namespace sesh_ai::ui {
 
 		// Call from the main-thread timer tick, on every platform.
 		//
-		// Two jobs. It hands any messages that arrived from JavaScript to the handler,
-		// which is what keeps them on REAPER's main thread instead of a CEF thread. And
+		// Two jobs. It drains the bridge hand-off (`ui/bridge_hand_off.h`), handing
+		// messages from JavaScript and intercepted sign-in redirects to their handlers in
+		// the order they arrived, which is what keeps them on REAPER's main thread
+		// instead of a CEF thread. And
 		// on macOS and Linux it pumps CEF's own loop, which those platforms need because
 		// they do not support the multi-threaded message loop Windows uses.
 		void pump_message_loop();
@@ -161,6 +170,37 @@ namespace sesh_ai::ui {
 			std::function<void(std::string message_name, SerializedBridgePayload payload)>;
 
 		void set_message_from_javascript_handler(MessageFromJavascriptHandler handler);
+
+		// Where an intercepted sign-in redirect goes (requirement 17.8). Invoked on the
+		// main thread, from `pump_message_loop`, once per navigation the request handler
+		// cancelled, in the order the hand-off received it relative to messages from
+		// JavaScript. The URL carries the authorization code, so it arrives as a secret
+		// and is never logged. With no handler set, a redirect is dropped and zeroized.
+		using InterceptedRedirectHandler = std::function<void(auth::secret_string redirect_url)>;
+
+		void set_intercepted_redirect_handler(InterceptedRedirectHandler handler);
+
+		// The configured redirect URI the request handler matches with
+		// `auth::parse_redirect_url` (requirements 17.8, 17.9). Must be set before
+		// `initialize_cef`, after which the request handler reads it on CEF's UI and IO
+		// threads without a lock, so a later call is refused and returns false. Left
+		// empty, nothing matches and nothing is intercepted.
+		bool set_sign_in_redirect_uri(std::string redirect_uri);
+
+		// Told whether the panel's browser exists: true from `OnAfterCreated`, false from
+		// `OnBeforeClose`. Invoked on CEF's UI thread, which is the main thread on macOS
+		// and Linux and CEF's own thread on Windows, so the observer must be safe to call
+		// from either; an atomic store is. The seam the Login Page Presenter's
+		// `PanelBrowserPresence` is meant to be driven from. Must be set before
+		// `initialize_cef`, for the same reason as the redirect URI; a later call is
+		// refused and returns false.
+		using BrowserPresenceObserver = std::function<void(bool browser_exists)>;
+
+		bool set_browser_presence_observer(BrowserPresenceObserver observer);
+
+		// Main thread, once per tick. True when the application's own `file://` page
+		// finished loading in the main frame since the previous call (requirement 30.5).
+		bool take_application_page_loaded();
 
 		// The function the React application installs on `window` and the extension
 		// calls into. One name, stated once, so the C++ and TypeScript sides cannot
@@ -199,6 +239,7 @@ namespace sesh_ai::ui {
 		CefRuntimeLayout runtime_layout_;
 		CefPlatformConfiguration platform_configuration_;
 		MessageFromJavascriptHandler message_from_javascript_handler_;
+		InterceptedRedirectHandler intercepted_redirect_handler_;
 		std::string failure_reason_;
 		bool cef_initialized_ = false;
 		bool cef_shut_down_ = false;

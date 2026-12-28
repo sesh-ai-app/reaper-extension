@@ -29,7 +29,7 @@
 //
 // Nor does it decide when the window is destroyed relative to the rest of teardown.
 // `DockablePanel::destroy_window` does, at the end of `plugin_entry.h`'s exit step:
-// after CEF has shut down at step three and after the registration set has undocked
+// after CEF has shut down at step four and after the registration set has undocked
 // the window. `LoadedExtension` declares the `PanelWindow` before the registration set,
 // the graph, and the browser host, so its destructor — the backstop here, the same way
 // the member order in `LoadedExtension` is, not the mechanism — also runs after all

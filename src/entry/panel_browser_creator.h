@@ -29,7 +29,9 @@
 #include <functional>
 #include <memory>
 #include <string>
+#include <utility>
 
+#include <auth/secret_string.h>
 #include <entry/cef_framework_location.h>
 #include <entry/cef_subprocess_helper_location.h>
 #include <entry/panel_asset_directory.h>
@@ -51,6 +53,35 @@ namespace sesh_ai::entry {
 	// extension binary — `entry/panel_asset_directory.h` says why there rather than
 	// under REAPER's resource path. This header reaches no filesystem library, for the
 	// same reason `CefRuntimeLayout` does not.
+	// What the panel's browser reports for sign-in (task 44.1), and the redirect URI its
+	// request handler intercepts (requirements 17.8, 17.9, 30.5).
+	//
+	// Every member may be empty, which is what a build that does not sign in looks like:
+	// nothing is intercepted, and nothing hears about the browser's presence or the
+	// application page loading. The plugin entry fills them from the object graph's
+	// `MainThreadSignIn` and the resolved Extension Settings (task 45.2).
+	struct PanelBrowserSignInHooks {
+		// `SESH_AI_COGNITO_REDIRECT_URI`. Handed to the host before `CefInitialize`,
+		// after which it is read on CEF's threads without a lock.
+		std::string sign_in_redirect_uri;
+
+		// `MainThreadSignIn::observe_panel_browser_presence`. Called on CEF's UI thread,
+		// from `OnAfterCreated` and `OnBeforeClose`. Also before `CefInitialize`.
+		std::function<void(bool browser_exists)> observe_browser_presence;
+
+		// `MainThreadSignIn::post_intercepted_redirect`. Main thread, from the pump.
+		std::function<void(auth::secret_string redirect_url)> post_intercepted_redirect;
+
+		// `MainThreadSignIn::note_application_page_loaded`. Main thread, from the pump,
+		// when the application's own page finished loading since the previous pump.
+		std::function<void()> note_application_page_loaded;
+
+		// `CefTokenEndpoint::mark_cef_initialized`. Main thread, once, right after
+		// `initialize_cef` succeeds. Until it is called a token exchange fails at once
+		// as retryable, since there is no CEF to make the request with.
+		std::function<void()> note_cef_initialized;
+	};
+
 	struct PanelBrowserSettings {
 		// The directory holding Vite's output. `UiHost::create_browser` is handed
 		// `<this>/index.html` as a `file://` URL, built by `build_local_asset_url`,
@@ -63,6 +94,8 @@ namespace sesh_ai::entry {
 		// inside the framework bundle and finds them itself. The subprocess path is
 		// found beside the binary by `entry/cef_subprocess_helper_location.h`.
 		ui::CefRuntimeLayout runtime_layout;
+
+		PanelBrowserSignInHooks sign_in_hooks;
 	};
 
 	// What a creator holds between being installed and being called.
@@ -90,7 +123,7 @@ namespace sesh_ai::entry {
 		// without it nothing the producer sends from the panel is ever read.
 		//
 		// Captures the host by raw pointer. The tick stops at teardown step one and the
-		// host is destroyed at step three, and the plugin entry clears this before it
+		// host is destroyed at step four, and the plugin entry clears this before it
 		// resets `browser_host` regardless.
 		std::function<void()> pump_browser_message_loop;
 
@@ -179,7 +212,8 @@ namespace sesh_ai::entry {
 		const ApplicationAssetDirectoryResolution& application_assets,
 		const CefSubprocessHelperResolution& subprocess_helper,
 		const CefFrameworkResolution& framework,
-		const PanelBrowserCreatorFactory& make_creator)
+		const PanelBrowserCreatorFactory& make_creator,
+		PanelBrowserSignInHooks sign_in_hooks = {})
 	{
 		if (!make_creator) {
 			PanelBrowserInstallation installation;
@@ -202,6 +236,8 @@ namespace sesh_ai::entry {
 		settings.runtime_layout.framework_library_path = framework.framework_library_path;
 		settings.runtime_layout.framework_directory = framework.framework_directory;
 		settings.runtime_layout.main_bundle_path = framework.main_bundle_path;
+
+		settings.sign_in_hooks = std::move(sign_in_hooks);
 
 		PanelBrowserInstallation installation = make_creator(settings);
 

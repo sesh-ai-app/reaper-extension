@@ -518,6 +518,39 @@ TEST_CASE("the bridge's inbound half answers where it should", "[composition][br
 	}
 }
 
+TEST_CASE("panel:sign_in is routed to the sign-in gate before the bridge parser", "[composition][bridge][sign_in]")
+{
+	// Task 44.1. Handed to the parser it would be read as a prompt and refused for
+	// lacking `promptText`. It is gated on the main thread instead and never queued.
+	ComposedGraph composed;
+
+	REQUIRE(composed.send_from_javascript("panel:sign_in", "{}"));
+	REQUIRE(composed.begin_sign_in_posts() == 1);
+	REQUIRE(composed.graph().dispatcher_sink().panel_request_count() == 1);
+	REQUIRE_FALSE(composed.graph().dispatcher_sink().last_message_problem().has_value());
+	REQUIRE(composed.drain_outbound().empty());
+
+	// A payload the schema refuses is discarded with one line, and nothing is posted.
+	REQUIRE_FALSE(composed.send_from_javascript("panel:sign_in", "{\"again\":true}"));
+	REQUIRE(composed.begin_sign_in_posts() == 1);
+	REQUIRE(composed.sign_in_log_lines().size() == 1);
+	REQUIRE(composed.drain_outbound().empty());
+}
+
+TEST_CASE("the sign-in state reaches the panel through the tick", "[composition][bridge][sign_in]")
+{
+	ComposedGraph composed;
+
+	composed.graph().sign_in_slot().write_view(sesh_ai::tests::sign_in_view_in(sesh_ai::ui::SignInViewState::signed_in));
+
+	REQUIRE(composed.ui_state_publication_requests() == 1);
+
+	composed.graph().ui_state_publisher()();
+
+	REQUIRE(composed.browser_host().count_of("view:sign_in_state") == 1);
+	REQUIRE(composed.graph().main_thread_sign_in().current_state() == sesh_ai::ui::SignInViewState::signed_in);
+}
+
 TEST_CASE("the connection state reaches the panel through the tick", "[composition][bridge]")
 {
 	// The one path in the graph that crosses a thread boundary. The Transport Client

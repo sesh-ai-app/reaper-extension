@@ -8,10 +8,11 @@
 // could. Same approach as `auth/secret_string_test.cpp` and `StreamKey`'s deleted
 // insertion operator.
 //
-// **Teardown order.** Unregister the timer, destroy the queues, shut down CEF, close
-// the socket, exit. Out of order, REAPER crashes on quit. The UI Host owns the third
-// step and refuses it when the first two have not happened — refuses *before* touching
-// CEF, so the browser is still alive when the violation is caught.
+// **Teardown order.** Unregister the timer, stop the Network Worker, destroy the queues
+// and the dispatcher, shut down CEF, exit. Out of order, REAPER crashes on quit. The UI
+// Host owns the fourth step and refuses it when the first three have not happened —
+// refuses *before* touching CEF, so the browser is still alive when the violation is
+// caught.
 //
 // **`file://` assets and the sign-in navigation are different paths.** The React
 // application is loaded from disk; the Cognito managed login page is a navigation to a
@@ -732,17 +733,30 @@ TEST_CASE("the teardown order is the one requirement 1.2 fixes", "[ui][host][tea
 {
 	// Stated rather than inferred. Every other test in this section depends on this
 	// order being right, so the order itself is asserted literally: the timer stops
-	// first so no tick can reach a torn-down browser, the queues go next so nothing is
-	// left with no destination, CEF third because a tick and a queue both outlive it
-	// otherwise, the socket fourth, and the process last.
+	// first so no tick can reach a torn-down browser, the Network Worker second because
+	// it and the Socket.IO io thread push into the queues and a token exchange waits on
+	// CEF, the queues third so nothing is left with no destination, CEF fourth because
+	// a tick, a queue, and a token exchange all outlive it otherwise, and the process
+	// last.
 	constexpr auto order = ShutdownSequence::required_order();
 
 	STATIC_REQUIRE(order.size() == 5);
 	STATIC_REQUIRE(order[0] == ShutdownStep::unregister_timer);
-	STATIC_REQUIRE(order[1] == ShutdownStep::destroy_queues);
-	STATIC_REQUIRE(order[2] == ShutdownStep::shut_down_cef);
-	STATIC_REQUIRE(order[3] == ShutdownStep::close_socket_io_connection);
+	STATIC_REQUIRE(order[1] == ShutdownStep::stop_network_worker);
+	STATIC_REQUIRE(order[2] == ShutdownStep::destroy_queues);
+	STATIC_REQUIRE(order[3] == ShutdownStep::shut_down_cef);
 	STATIC_REQUIRE(order[4] == ShutdownStep::exit_extension);
+}
+
+TEST_CASE("each teardown step describes itself in the words of requirement 1.2", "[ui][host][teardown]")
+{
+	// The description is what a violation's log line names, so a producer's log says
+	// which step was out of order in the terms the design uses.
+	STATIC_REQUIRE(describe(ShutdownStep::unregister_timer) == "unregister the timer");
+	STATIC_REQUIRE(describe(ShutdownStep::stop_network_worker) == "stop the network worker");
+	STATIC_REQUIRE(describe(ShutdownStep::destroy_queues) == "destroy the queues and the dispatcher");
+	STATIC_REQUIRE(describe(ShutdownStep::shut_down_cef) == "shut down cef");
+	STATIC_REQUIRE(describe(ShutdownStep::exit_extension) == "exit");
 }
 
 TEST_CASE("the sequence accepts the required order and nothing else", "[ui][host][teardown]")
@@ -771,10 +785,10 @@ TEST_CASE("the sequence accepts the required order and nothing else", "[ui][host
 		CHECK_FALSE(sequence.record(ShutdownStep::shut_down_cef));
 		REQUIRE(sequence.violations().size() == 1);
 		CHECK(sequence.violations().front().attempted_step == ShutdownStep::shut_down_cef);
-		CHECK(sequence.violations().front().expected_step == ShutdownStep::destroy_queues);
+		CHECK(sequence.violations().front().expected_step == ShutdownStep::stop_network_worker);
 		CHECK(sequence.violations().front().description
-			== "teardown step 'shut down cef' was attempted but 'destroy the queues' was "
-				"required next");
+			== "teardown step 'shut down cef' was attempted but 'stop the network worker' "
+				"was required next");
 		CHECK(sequence.broken());
 	}
 
@@ -837,11 +851,29 @@ TEST_CASE("the UI Host will not shut CEF down out of turn", "[ui][host][teardown
 		CHECK(sequence.broken());
 	}
 
+	SECTION("with the network worker still running")
+	{
+		// A token exchange the worker is waiting on is completed by a CEF callback
+		// (the CEF Token Endpoint), so the worker has to be joined before CEF goes.
+		ShutdownSequence sequence;
+
+		REQUIRE(sequence.record(ShutdownStep::unregister_timer));
+
+		const auto outcome = ui_host.shut_down(sequence);
+
+		CHECK_FALSE(outcome.cef_shut_down);
+		CHECK(outcome.refusal == BridgeRefusalReason::shutdown_step_out_of_order);
+		CHECK(sequence.violations().back().expected_step == ShutdownStep::stop_network_worker);
+		CHECK(browser_host.shut_down_cef_call_count == 0);
+		CHECK_FALSE(ui_host.cef_shut_down());
+	}
+
 	SECTION("with the queues still alive")
 	{
 		ShutdownSequence sequence;
 
 		REQUIRE(sequence.record(ShutdownStep::unregister_timer));
+		REQUIRE(sequence.record(ShutdownStep::stop_network_worker));
 
 		CHECK_FALSE(ui_host.shut_down(sequence).cef_shut_down);
 		CHECK(browser_host.shut_down_cef_call_count == 0);
@@ -869,7 +901,7 @@ TEST_CASE("the UI Host will not shut CEF down out of turn", "[ui][host][teardown
 		CHECK(ui_host.cef_shut_down());
 		CHECK_FALSE(ui_host.browser_created());
 		CHECK_FALSE(sequence.broken());
-		CHECK(sequence.is_next(ShutdownStep::close_socket_io_connection));
+		CHECK(sequence.is_next(ShutdownStep::exit_extension));
 	}
 
 	SECTION("a second shutdown is reported, not attempted again")

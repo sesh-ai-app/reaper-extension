@@ -36,6 +36,7 @@ import type {
 	ConnectionStateView,
 	PendingConfirmationView,
 	ScriptDownloadPayload,
+	SignInStateView,
 	StreamErrorView,
 	StreamIngestDisplay,
 } from '../bridge/payloads';
@@ -106,6 +107,17 @@ export interface ConversationState {
 	/** The last connection status published, or `null` before the first one. Not a guess at "disconnected". */
 	connection: ConnectionStateView | null;
 
+	/**
+	 * The last sign-in state published, or `null` before the first one. A field of its own
+	 * rather than part of `connection`, because the two are independent: a producer can be
+	 * signed in and disconnected, or connected while a refresh is in flight. Null rather than
+	 * a guessed `signedOut`, because the extension may be `notConfigured`, and a sign-in
+	 * button shown during startup to a producer who cannot sign in is a button that does
+	 * nothing. The UI host sends the state once the page has loaded (requirement 30.5), so
+	 * null lasts about one timer tick.
+	 */
+	signIn: SignInStateView | null;
+
 	/** The confirmation awaiting the producer, or `null`. Superseded by a newer one. */
 	pendingConfirmation: PendingConfirmationView | null;
 
@@ -134,6 +146,7 @@ export const initialConversationState: ConversationState = {
 	streamingResponse: null,
 	conversationId: null,
 	connection: null,
+	signIn: null,
 	pendingConfirmation: null,
 	confirmationAnswerSubmitted: false,
 	latestConfirmationResolution: null,
@@ -142,7 +155,7 @@ export const initialConversationState: ConversationState = {
 	scriptDownloads: [],
 };
 
-/** Everything that changes the conversation: the seven inbound messages, and what the UI did. */
+/** Everything that changes the conversation: the eight inbound messages, and what the UI did. */
 export type ConversationAction = { kind: 'producerPromptSent'; id: string; promptText: string; sentAt: number }
 
 	/** `view:agent_response`. */
@@ -159,6 +172,9 @@ export type ConversationAction = { kind: 'producerPromptSent'; id: string; promp
 
 	/** `view:connection_state`. */
 	| { kind: 'connectionStatePublished'; view: ConnectionStateView }
+
+	/** `view:sign_in_state`. */
+	| { kind: 'signInStatePublished'; view: SignInStateView }
 
 	/** `view:stream_error`. */
 	| { kind: 'streamErrorPublished'; view: StreamErrorView }
@@ -319,6 +335,12 @@ export function conversationReducer(
 
 		case 'connectionStatePublished':
 			return { ...state, connection: action.view };
+
+		case 'signInStatePublished':
+			// Replaced, and nothing else touched. The connection status is the Transport
+			// Client's to publish; inferring it from a sign-in state would show "connected" to
+			// a signed-in producer whose socket is down.
+			return { ...state, signIn: action.view };
 
 		case 'streamErrorPublished':
 			return { ...state, streamError: action.view };

@@ -65,6 +65,11 @@ target_compile_definitions(sesh_ai_tests PRIVATE
 target_compile_definitions(sesh_ai_tests PRIVATE
 	"SESH_AI_APPLICATION_ASSET_DIRECTORY_NAME=\"${SESH_AI_APPLICATION_ASSET_DIRECTORY_NAME}\""
 )
+# And the directory the schema bundle is placed and installed as, for the same
+# comparison against src/entry/schema_bundle_directory.h (task 45.2).
+target_compile_definitions(sesh_ai_tests PRIVATE
+	"SESH_AI_SCHEMA_BUNDLE_DIRECTORY_NAME=\"${SESH_AI_SCHEMA_BUNDLE_DIRECTORY_NAME}\""
+)
 
 # The queue pair is the one thing in this codebase whose contract is about threads,
 # so the suite actually runs threads against it rather than reasoning about the

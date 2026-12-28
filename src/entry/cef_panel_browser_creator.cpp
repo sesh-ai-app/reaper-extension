@@ -80,6 +80,7 @@ namespace sesh_ai::entry {
 			&deferred_browser_host,
 			state = installation.state,
 			runtime_layout = settings.runtime_layout,
+			sign_in_hooks = settings.sign_in_hooks,
 			application_entry_point_url = application_entry_point.url
 		](void* parent_window_handle) -> bool {
 			if (parent_window_handle == nullptr) {
@@ -93,6 +94,20 @@ namespace sesh_ai::entry {
 				runtime_layout
 			);
 
+			// Sign-in (task 44.1). The redirect URI and the presence observer are read on
+			// CEF's threads without a lock, so the host refuses them after
+			// `CefInitialize`, and they are set here, before it. An empty URI intercepts
+			// nothing.
+			host->set_sign_in_redirect_uri(sign_in_hooks.sign_in_redirect_uri);
+
+			if (sign_in_hooks.observe_browser_presence) {
+				host->set_browser_presence_observer(sign_in_hooks.observe_browser_presence);
+			}
+
+			if (sign_in_hooks.post_intercepted_redirect) {
+				host->set_intercepted_redirect_handler(sign_in_hooks.post_intercepted_redirect);
+			}
+
 			// `CefInitialize` is process-wide and cannot be undone, so it happens before
 			// anything is bound and a failure leaves the deferred host unbound rather
 			// than bound to a host that never came up.
@@ -100,6 +115,12 @@ namespace sesh_ai::entry {
 				state->last_failure_reason = cef_initialization_failure_reason(*host);
 
 				return false;
+			}
+
+			// The CEF Token Endpoint can post its request to CEF's UI thread from here on.
+			// CEF stays initialized until teardown, so nothing undoes this before then.
+			if (sign_in_hooks.note_cef_initialized) {
+				sign_in_hooks.note_cef_initialized();
 			}
 
 			// Messages from JavaScript go to `UiHost::receive_from_javascript`, which is
@@ -134,8 +155,16 @@ namespace sesh_ai::entry {
 			// The tick calls this. It is what drains messages from JavaScript onto
 			// REAPER's main thread, and on macOS and Linux what runs CEF's loop. Set
 			// before the browser is created so the first tick after it pumps.
-			state->pump_browser_message_loop = [cef_host] {
+			//
+			// After the pump, the "application page loaded" flag is read once, so a page
+			// that reloaded is sent the current sign-in state on the next publish step
+			// (requirement 30.5).
+			state->pump_browser_message_loop = [cef_host, note_application_page_loaded = sign_in_hooks.note_application_page_loaded] {
 				cef_host->pump_message_loop();
+
+				if (cef_host->take_application_page_loaded() && note_application_page_loaded) {
+					note_application_page_loaded();
+				}
 			};
 
 			const ui::CreateBrowserOutcome outcome =
