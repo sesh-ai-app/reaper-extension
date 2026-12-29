@@ -152,7 +152,7 @@ export function SignInPanel({ signIn, requestSignIn }: SignInPanelProps) {
 			{offersSignInButton(signIn.state) && (
 				<button
 					type="button"
-					className="sign-in-panel__button"
+					className="sign-in-panel__button button-primary"
 					onClick={pressSignIn}
 					disabled={awaitingAnswerToPress}
 				>

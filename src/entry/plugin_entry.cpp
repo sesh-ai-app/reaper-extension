@@ -61,7 +61,8 @@
 //     (task 26.1) and, on macOS, the framework and the plain helper bundle as CEF's
 //     main bundle (task 26.2, `entry/cef_framework_location.h`). A missing piece drops
 //     the creator with a line naming the path, the same as missing assets. The cache
-//     path is task 27's and is still empty.
+//     path stays empty, which is the in-memory profile, and CEF's root cache directory
+//     is made per load by the browser host (`ui/cef_root_cache_directory.h`).
 //   - **Assets that are not beside the binary** — every development build — drop the
 //     creator, and the line names the path that was looked for.
 //
@@ -90,6 +91,8 @@
 #include <entry/main_thread_dispatcher.h>
 #include <entry/panel_asset_directory.h>
 #include <entry/panel_browser_creator.h>
+#include <entry/panel_key_event_forwarding.h>
+#include <entry/panel_keyboard_routing.h>
 #include <entry/panel_window.h>
 #include <entry/reaper_panel_window.h>
 #include <entry/reaper_timer_registrar.h>
@@ -213,6 +216,8 @@ namespace {
 			return "hookcommand";
 		case RegistrationKind::menu_item:
 			return "hookcustommenu";
+		case RegistrationKind::keyboard_accelerator:
+			return "accelerator";
 		case RegistrationKind::dockable_panel:
 			return nullptr;
 		}
@@ -229,6 +234,8 @@ namespace {
 			return "-hookcommand";
 		case RegistrationKind::menu_item:
 			return "-hookcustommenu";
+		case RegistrationKind::keyboard_accelerator:
+			return "-accelerator";
 		case RegistrationKind::dockable_panel:
 			return nullptr;
 		}
@@ -519,10 +526,55 @@ namespace {
 				log_
 			);
 
+			// Once, on the opening that initialized CEF. Every notice is a step that did
+			// not work, so it is a warning even when CEF initialized anyway.
+			if (panel_browser_state_ != nullptr && !panel_browser_state_->initialization_notice.empty()) {
+				log_.write(LogSeverity::warning, panel_browser_state_->initialization_notice);
+				panel_browser_state_->initialization_notice.clear();
+			}
+
 			return true;
 		}
 
 		int show_panel_command_id() const { return show_panel_command_id_; }
+
+		// What the "accelerator" hook answers for one keystroke. The decision is
+		// `entry/panel_keyboard_routing.h`'s; this asks SWELL or Win32 its two questions
+		// and, on macOS, forwards the event when the decision says to.
+		int translate_accelerator(const MSG* message) const
+		{
+			if (message == nullptr) {
+				return sesh_ai::entry::accelerator_result_not_our_window;
+			}
+
+			sesh_ai::entry::PanelKeystroke keystroke;
+			keystroke.panel_window = panel_window_.native_window();
+			keystroke.target_window = static_cast<void*>(message->hwnd);
+			keystroke.browser_accepts_keystrokes = entry_.panel_browser_created() && !entry_.was_shut_down();
+
+			sesh_ai::entry::PanelWindowRelations relations;
+			relations.is_visible = [](void* window) {
+				return IsWindowVisible(static_cast<HWND>(window)) != 0;
+			};
+			relations.is_descendant = [](void* ancestor, void* window) {
+				return IsChild(static_cast<HWND>(ancestor), static_cast<HWND>(window)) != 0;
+			};
+
+			constexpr sesh_ai::ui::HostPlatform platform = sesh_ai::ui::current_host_platform();
+
+			const sesh_ai::entry::PanelKeystrokeRoute route =
+				sesh_ai::entry::route_panel_keystroke(keystroke, platform, relations);
+
+			bool forwarded = false;
+
+#if defined(__APPLE__)
+			if (route == sesh_ai::entry::PanelKeystrokeRoute::forward_to_browser_and_eat) {
+				forwarded = sesh_ai::entry::forward_current_key_event_to_window_of(keystroke.target_window);
+			}
+#endif
+
+			return sesh_ai::entry::accelerator_result_for(route, platform, forwarded);
+		}
 
 	private:
 		// The graph, before the dispatcher that routes into it.
@@ -558,6 +610,9 @@ namespace {
 			dependencies.schema_directory = resolve_schema_directory();
 			dependencies.write_main_thread_log_line = [this](std::string_view line) {
 				log_.write(LogSeverity::warning, line);
+			};
+			dependencies.write_main_thread_information_line = [this](std::string_view line) {
+				log_.write(LogSeverity::information, line);
 			};
 			dependencies.write_network_thread_log_line = [](LogSeverity severity, std::string_view line) {
 				write_log_line_to_standard_error(severity, line);
@@ -768,6 +823,20 @@ namespace {
 			menu_item.description = "the Sesh AI entry in REAPER's customizable menus";
 			plan.registrations.push_back(std::move(menu_item));
 
+			// Last of the load-time registrations, so it is the first of them released.
+			// It reads the panel window, which outlives every registration: the window is
+			// destroyed in `on_exit`, after `release_all`. `isLocal` must be true, per
+			// `reaper_plugin.h`.
+			keyboard_accelerator_.translateAccel = &translate_accelerator_for_loaded_extension;
+			keyboard_accelerator_.isLocal = true;
+			keyboard_accelerator_.user = nullptr;
+
+			RegistrationRequest keyboard_accelerator;
+			keyboard_accelerator.kind = RegistrationKind::keyboard_accelerator;
+			keyboard_accelerator.payload = &keyboard_accelerator_;
+			keyboard_accelerator.description = "the hook that sends keys typed into the Sesh AI panel to it";
+			plan.registrations.push_back(std::move(keyboard_accelerator));
+
 			// The dockable panel is deliberately not here. It needs an `HWND`, which is
 			// created when the panel action fires rather than at load —
 			// `DockablePanel::open` takes it into the same set then, so it is the last
@@ -797,6 +866,15 @@ namespace {
 							&& panel_browser_state_ != nullptr
 							&& panel_browser_state_->pump_browser_message_loop) {
 							panel_browser_state_->pump_browser_message_loop();
+
+							// What the browser had to say: a load error, a cancelled
+							// navigation, a refused request. Rare, capped per launch by the
+							// hand-off, and never quoting a URL.
+							for (const std::string& line : panel_browser_state_->diagnostic_lines) {
+								log_.write(LogSeverity::information, line);
+							}
+
+							panel_browser_state_->diagnostic_lines.clear();
 						}
 
 						// Returned rather than logged by the dispatcher, because this is
@@ -828,7 +906,7 @@ namespace {
 		// platform configuration gives it (`entry/cef_subprocess_helper_location.h`), and
 		// so are the framework and the main bundle on macOS and `libcef.dll` on Windows
 		// (`entry/cef_framework_location.h`). Three more file-existence checks at most.
-		// The cache path is task 27's and is left empty until then.
+		// The cache path is left empty, which is the in-memory profile.
 		sesh_ai::entry::PanelBrowserCreator build_panel_browser_creator()
 		{
 			const std::string& extension_binary_path = extension_binary_path_;
@@ -997,8 +1075,19 @@ namespace {
 				// CEF shut down inside `UiHost::shut_down`, while the panel window it is
 				// a child of still existed — the window outlives this step on purpose.
 				if (panel_browser_state_ != nullptr) {
-					// The pump first: it points at the host about to go.
+					// After CefShutdown, the host has removed this load's CEF data
+					// directory, or says why it could not. Read before the host goes.
+					if (panel_browser_state_->read_shutdown_notice) {
+						const std::string notice = panel_browser_state_->read_shutdown_notice();
+
+						if (!notice.empty()) {
+							log_.write(LogSeverity::warning, notice);
+						}
+					}
+
+					// The callables first: they point at the host about to go.
 					panel_browser_state_->pump_browser_message_loop = nullptr;
+					panel_browser_state_->read_shutdown_notice = nullptr;
 					panel_browser_state_->browser_host.reset();
 				}
 
@@ -1062,6 +1151,24 @@ namespace {
 			}
 		}
 
+		// REAPER's "accelerator" callback. It carries the record it was registered with,
+		// but the instance is found the same way as the other hooks, so all of them stop
+		// reaching it at the same moment.
+		static int translate_accelerator_for_loaded_extension(MSG* message, accelerator_register_t* /*record*/)
+		{
+			if (loaded_extension == nullptr) {
+				return sesh_ai::entry::accelerator_result_not_our_window;
+			}
+
+			// Called through a C function pointer for every keystroke in REAPER. A throw
+			// here would be a crash, so it becomes "not ours", and REAPER handles the key.
+			try {
+				return loaded_extension->translate_accelerator(message);
+			} catch (...) {
+				return sesh_ai::entry::accelerator_result_not_our_window;
+			}
+		}
+
 		// Flag 0 is REAPER initialising the default menu, which is when items may be
 		// added; flag 1 is each time it is shown, which is when dynamic state may be
 		// set. Populating the menu needs the platform menu API and belongs with the
@@ -1081,6 +1188,10 @@ namespace {
 		reaper_plugin_info_t* plugin_info_ = nullptr;
 		gaccel_register_t show_panel_action_{};
 		int show_panel_command_id_ = 0;
+
+		// The same holds for the "accelerator" record: REAPER keeps its address while
+		// the registration stands.
+		accelerator_register_t keyboard_accelerator_{};
 
 		// Written by `build_panel_browser_creator` from inside `entry_`'s initialiser,
 		// so it has to be constructed before `entry_` is — up here with the rest of

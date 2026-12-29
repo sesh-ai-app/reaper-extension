@@ -29,6 +29,7 @@
  */
 
 import Markdown, { defaultUrlTransform, type Components } from 'react-markdown';
+import './markdown-content.css';
 
 /** The three URL schemes a link in an agent response may use. */
 const permittedUrlSchemes = ['http:', 'https:', 'mailto:'];

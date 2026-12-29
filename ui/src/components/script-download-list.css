@@ -1,0 +1,69 @@
+/*
+ * The ReaScript downloads, at the end of the transcript. Each is a card: the file name in
+ * IBM Plex Mono, size and expiry as subdued readouts, and the download as the green
+ * primary action, since it is the one thing to do here.
+ */
+
+.script-download-list {
+	display: flex;
+	flex-direction: column;
+	gap: 0.375rem;
+	min-width: 0;
+}
+
+.script-download-list__heading {
+	font-size: 0.8125rem;
+	font-weight: 600;
+}
+
+.script-download-list__explanation {
+	color: var(--sesh-text-muted);
+	font-size: 0.8125rem;
+}
+
+.script-download-list__downloads {
+	display: flex;
+	flex-direction: column;
+	gap: 0.5rem;
+	padding: 0;
+	list-style: none;
+}
+
+.script-download-list__download {
+	display: grid;
+	grid-template-columns: minmax(0, 1fr) auto;
+	gap: 0.125rem 0.75rem;
+	align-items: center;
+	padding: 0.5rem 0.625rem;
+	border: 1px solid var(--sesh-border);
+	border-radius: 6px;
+	background: var(--sesh-surface);
+}
+
+.script-download-list__download > p {
+	grid-column: 1;
+}
+
+.script-download-list__file-name {
+	font-family: var(--sesh-font-mono);
+	font-weight: 500;
+	overflow-wrap: anywhere;
+}
+
+.script-download-list__size,
+.script-download-list__expiry,
+.script-download-list__expired {
+	color: var(--sesh-text-muted);
+	font-family: var(--sesh-font-mono);
+	font-size: 0.75rem;
+}
+
+.script-download-list__expired {
+	font-family: var(--sesh-font-ui);
+	font-size: 0.8125rem;
+}
+
+.script-download-list__link {
+	grid-column: 2;
+	grid-row: 1 / span 4;
+}

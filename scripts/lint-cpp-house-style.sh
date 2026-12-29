@@ -46,8 +46,9 @@ repository_root="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 cd "${repository_root}"
 
 # tests/ as well as src/. The suite is two thirds of the C++ in this repository and
-# there is no reason it should be held to a looser standard than the sources.
-cpp_source_file_list="$(find src tests -type f \( -name '*.cpp' -o -name '*.h' \) | sort)"
+# there is no reason it should be held to a looser standard than the sources. The
+# extension's own Objective-C++ (.mm) is held to the same rules.
+cpp_source_file_list="$(find src tests -type f \( -name '*.cpp' -o -name '*.h' -o -name '*.mm' \) | sort)"
 
 if [ -z "${cpp_source_file_list}" ]; then
 	echo "lint-cpp-house-style: no C++ sources found under src/ or tests/." >&2

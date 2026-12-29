@@ -30,8 +30,23 @@
 // The minimal distribution `CMakeLists.txt` downloads carries no samples, so this follows
 // `tests/cefsimple/` in the CEF repository at the commit the pin names (g564dd6c). On
 // macOS that is `process_helper_mac.cc`: enter the sandbox, load the framework at run time,
-// then execute. On Windows and Linux cefsimple's own executable doubles as its helper, so
-// what is taken from it is the entry point and the `CefApp`.
+// then execute. This helper skips the first step, because the extension runs CEF with
+// `no_sandbox` on every platform (`process_sandbox_enabled` in `ui/ui_host.h` says why).
+// On Windows and Linux cefsimple's own executable doubles as its helper, so what is taken
+// from it is the entry point and the `CefApp`.
+//
+// ---------------------------------------------------------------------------
+// No sandbox
+//
+// On macOS cefsimple's helper enters the sandbox before it loads the framework, through
+// `CefScopedSandboxContext`, whenever CEF's CMake option USE_SANDBOX defines
+// CEF_USE_SANDBOX. A sandboxed helper started from REAPER's `UserPlugins` is refused the
+// framework, which is outside REAPER.app, so the renderer never starts. CMakeLists.txt
+// therefore builds the macOS and Linux helpers with USE_SANDBOX off, and the check below
+// stops a build that turns it back on without also changing `process_sandbox_enabled`
+// and this file. Windows keeps CEF's default of USE_SANDBOX on, which there only selects
+// the API version and a bootstrap definition, and the helper passes CEF no sandbox
+// information either way.
 //
 // ---------------------------------------------------------------------------
 // Threads
@@ -56,14 +71,12 @@
 
 #if defined(__APPLE__)
 #include <include/wrapper/cef_library_loader.h>
-
-// CEF's CMake support defines this when its USE_SANDBOX option is on, which it is by
-// default. The extension asks for the sandbox on macOS (`process_sandbox_enabled` in
-// `ui/ui_host.h`), and a renderer that was asked to be sandboxed has to enter the sandbox
-// here, before the framework is loaded.
-#if defined(CEF_USE_SANDBOX)
-#include <include/cef_sandbox_mac.h>
 #endif
+
+// CEF's CMake support defines this on macOS and Linux when its USE_SANDBOX option is on.
+// See "No sandbox" above.
+#if defined(CEF_USE_SANDBOX)
+#error "The CEF helper is built without the sandbox: configure with USE_SANDBOX off on macOS and Linux (CMakeLists.txt sets it), or change process_sandbox_enabled in ui/ui_host.h and this file together"
 #endif
 
 #if defined(_WIN32)
@@ -265,8 +278,9 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int)
 
 	CefRefPtr<CefApp> application{new helper_application};
 
-	// No sandbox information. The Windows sandbox can only be set up from the host
-	// executable's entry point, and that belongs to REAPER (`ui/cef_browser_host.h`).
+	// No sandbox information. CEF runs with `no_sandbox` on every platform, and the
+	// Windows sandbox could only be set up from the host executable's entry point, which
+	// belongs to REAPER (`process_sandbox_enabled` in `ui/ui_host.h`).
 	return CefExecuteProcess(main_arguments, application, nullptr);
 }
 
@@ -275,16 +289,6 @@ int APIENTRY wWinMain(HINSTANCE instance, HINSTANCE, LPWSTR, int)
 int main(int argument_count, char* argument_values[])
 {
 #if defined(__APPLE__)
-#if defined(CEF_USE_SANDBOX)
-	// Before the framework is loaded, as cefsimple does it. The sandbox library is found
-	// inside the framework, at a path relative to this executable.
-	CefScopedSandboxContext sandbox_context;
-
-	if (!sandbox_context.Initialize(argument_count, argument_values)) {
-		return helper_could_not_reach_cef_exit_code;
-	}
-#endif
-
 	// On macOS the framework has to be loaded at run time rather than linked, which is why
 	// the target does not link it. `LoadInHelper` looks for it three directories above this
 	// executable, which is where it is when this executable is

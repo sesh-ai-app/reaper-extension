@@ -40,6 +40,7 @@
 import { useTranslation } from 'react-i18next';
 
 import type { StreamErrorView } from '../bridge/payloads';
+import './stream-error-banner.css';
 
 /** Where a code's translation lives, when this build has one. */
 function translationKeyForErrorCode(code: string): string {
@@ -100,7 +101,7 @@ export function StreamErrorBanner({ error, dismiss }: StreamErrorBannerProps) {
 				)}
 			</details>
 
-			<button type="button" className="stream-error-banner__dismiss" onClick={dismiss}>
+			<button type="button" className="stream-error-banner__dismiss button-secondary" onClick={dismiss}>
 				{t('streamError.dismiss')}
 			</button>
 		</div>

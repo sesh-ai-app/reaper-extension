@@ -96,8 +96,8 @@
 //      while the panel window is still alive and docked; then the object graph and the
 //      CEF-backed browser host are destroyed.
 //   5. Exit: `release_all` gives the registrations back in reverse — the dock first,
-//      which is `DockWindowRemove`, then the menu item, the action hook, and the action
-//      — and `on_exit` destroys the panel window last of all
+//      which is `DockWindowRemove`, then the keyboard accelerator, the menu item, the
+//      action hook, and the action — and `on_exit` destroys the panel window last of all
 //      (`DockablePanel::destroy_window`, which refuses if the window is still docked or
 //      still holds a browser).
 //
@@ -144,6 +144,12 @@ namespace sesh_ai::entry {
 		// which is how a menu item is contributed.
 		menu_item,
 
+		// "accelerator" — a place in REAPER's keyboard processing, ahead of its action
+		// shortcuts, so keys typed into the panel's browser reach it
+		// (`entry/panel_keyboard_routing.h`). Taken last at load, so it is released
+		// before the menu item, the action hook, and the action, and after the dock.
+		keyboard_accelerator,
+
 		// `DockWindowAddEx` / `DockWindowRemove` rather than `Register`. The panel is a
 		// window REAPER docks, not an entry in a table.
 		dockable_panel
@@ -158,6 +164,8 @@ namespace sesh_ai::entry {
 			return "action hook";
 		case RegistrationKind::menu_item:
 			return "menu item";
+		case RegistrationKind::keyboard_accelerator:
+			return "keyboard accelerator";
 		case RegistrationKind::dockable_panel:
 			return "dockable panel";
 		}

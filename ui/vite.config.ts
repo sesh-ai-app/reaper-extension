@@ -79,13 +79,75 @@ function requireEveryBundledNoticeReproduced(): Plugin {
 	};
 }
 
+// The attributes that make Chromium fetch a tag's resource in CORS mode.
+const MODULE_SCRIPT_TYPE_ATTRIBUTE_PATTERN = /\s+type="module"/g;
+const CROSSORIGIN_ATTRIBUTE_PATTERN = /\s+crossorigin(="[^"]*")?/g;
+const SCRIPT_OPENING_TAG_PATTERN = /<script\b([^>]*)\bsrc=/g;
+
+/**
+ * Makes the built page load from `file://` as classic scripts and plain stylesheets.
+ *
+ * Vite emits `<script type="module" crossorigin>` and `<link rel="stylesheet" crossorigin>`.
+ * Chromium fetches both in CORS mode, and a `file://` page has the opaque origin `null`, so
+ * it refuses them ("Cross origin requests are only supported for protocol schemes: … http,
+ * https …"). The page then stays blank: `#root` is never mounted. So the bundle is built as
+ * one IIFE (the `format` below), and this rewrites the tags Vite injected: no `type="module"`,
+ * no `crossorigin`, and `defer` so the script still runs after `#root` is parsed, as a module
+ * script would have.
+ *
+ * Fails the build when the output could not load from `file://`: a chunk other than the one
+ * entry (an IIFE cannot import a second chunk), or a tag still carrying either attribute.
+ */
+function loadFromFileUrls(): Plugin {
+	return {
+		name: 'sesh-ai:load-from-file-urls',
+		apply: 'build',
+		// After Vite's own HTML plugin, so `generateBundle` sees the page it emitted.
+		enforce: 'post',
+		transformIndexHtml: {
+			order: 'post',
+			handler(html) {
+				return html
+					.replace(MODULE_SCRIPT_TYPE_ATTRIBUTE_PATTERN, '')
+					.replace(CROSSORIGIN_ATTRIBUTE_PATTERN, '')
+					.replace(SCRIPT_OPENING_TAG_PATTERN, (_match, attributes: string) => `<script${attributes.trimEnd()} defer src=`);
+			},
+		},
+		generateBundle(_outputOptions, bundle) {
+			const problems: string[] = [];
+			Object.values(bundle).forEach((output) => {
+				if (output.type === 'chunk' && !output.isEntry) {
+					problems.push(`${output.fileName} is a separate chunk, which a classic script cannot import`);
+				}
+				if (output.type === 'asset' && output.fileName.endsWith('.html')) {
+					const html = String(output.source);
+					if (html.includes('type="module"') || html.includes('crossorigin')) {
+						problems.push(`${output.fileName} still loads a resource in CORS mode, which a file:// page cannot`);
+					}
+				}
+			});
+			if (problems.length > 0) {
+				this.error(`The panel could not load from file://:\n  ${problems.sort().join('\n  ')}\n`);
+			}
+		},
+	};
+}
+
 export default defineConfig({
 	// CEF loads the built application from `file://`, never from an HTTP origin, so every
 	// emitted asset URL must be relative. The default base of `/` would resolve script and
 	// stylesheet references against the filesystem root and the panel would load blank.
 	base: './',
-	plugins: [react(), requireEveryBundledNoticeReproduced()],
+	plugins: [react(), requireEveryBundledNoticeReproduced(), loadFromFileUrls()],
 	build: {
+		// A classic script, because a module script cannot load from `file://`
+		// (`loadFromFileUrls` above). The module preload polyfill is module-only.
+		modulePreload: false,
+		rolldownOptions: {
+			output: {
+				format: 'iife',
+			},
+		},
 		// CMake packages this directory into the extension. It is generated per build and
 		// deliberately absent from version control (requirement 27.2).
 		outDir: 'dist',

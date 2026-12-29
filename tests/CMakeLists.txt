@@ -2,7 +2,8 @@
 #
 # Nothing here links against the extension's shared library. The library is a
 # REAPER plugin and loading it outside REAPER is not meaningful, so the logic
-# under test is compiled into the test binary directly as the source domains grow
+# under test is compiled into the test binary directly, from headers and one macOS
+# source file below, as the source domains grow
 # — envelope codec, schema validator, track resolver, context builder,
 # folder-depth arithmetic, unit conversion.
 
@@ -24,6 +25,14 @@ file(GLOB_RECURSE SESH_AI_TEST_SOURCES CONFIGURE_DEPENDS
 )
 
 add_executable(sesh_ai_tests ${SESH_AI_TEST_SOURCES})
+
+# The one library source the suite compiles. It is two sysctl calls with no dependency
+# beyond the C library, and tests/ui/system_version_compatibility_test.cpp checks on
+# macOS that they reach kern.system_version_compat. Every other platform leaves it out
+# of the library too.
+if(SESH_AI_PLATFORM_MACOS)
+	target_sources(sesh_ai_tests PRIVATE "${SESH_AI_SYSTEM_VERSION_COMPATIBILITY_MACOS_SOURCE}")
+endif()
 
 target_include_directories(sesh_ai_tests PRIVATE ${SESH_AI_INCLUDE_DIRECTORIES})
 

@@ -113,6 +113,7 @@ namespace {
 	int action_hook_payload = 0;
 	int menu_item_payload = 0;
 	int panel_payload = 0;
+	int keyboard_accelerator_payload = 0;
 
 	std::vector<RegistrationRequest> three_registrations()
 	{
@@ -617,6 +618,60 @@ TEST_CASE("the exit step is where the registrations go back", "[entry][teardown]
 		"register action",
 		"register action hook",
 		"register menu item",
+		"unregister menu item",
+		"unregister action hook",
+		"unregister action"
+	};
+
+	CHECK(registrar.call_log == expected_calls);
+}
+
+TEST_CASE("the keyboard accelerator goes back after the dock and before the panel window", "[entry][teardown]")
+{
+	// The plan `plugin_entry.cpp` builds: the accelerator is the last load-time
+	// registration, and the dock is taken later, when the panel opens. The hook reads the
+	// panel window, so it must be released before `on_exit` destroys that window, and the
+	// dock must leave first because it is the window's own registration.
+	recording_registrar registrar;
+	RegistrationSet registrations{registrar};
+	recording_components components;
+
+	std::vector<RegistrationRequest> load_time_registrations = three_registrations();
+	load_time_registrations.push_back(
+		RegistrationRequest{RegistrationKind::keyboard_accelerator, &keyboard_accelerator_payload, "the keyboard hook"}
+	);
+
+	TeardownSteps teardown = teardown_over(components);
+
+	std::size_t registrations_outstanding_when_the_window_goes = 99;
+	teardown.on_exit = [&registrar, &registrations_outstanding_when_the_window_goes] {
+		registrations_outstanding_when_the_window_goes = registrar.outstanding.size();
+		return true;
+	};
+
+	PluginEntry entry{registrations, plan_with(std::move(load_time_registrations)), std::move(teardown)};
+
+	REQUIRE(entry.load().loaded);
+
+	// What `DockablePanel::open` does when the panel action fires.
+	REQUIRE(registrations.add(RegistrationRequest{RegistrationKind::dockable_panel, &panel_payload, "the panel"}));
+
+	ShutdownSequence sequence;
+	const ShutdownReport report = entry.shut_down(sequence);
+
+	CHECK(report.completed);
+	CHECK(report.registrations_released == 5);
+	CHECK(registrations_outstanding_when_the_window_goes == 0);
+	CHECK(registrar.unmatched_unregister_count == 0);
+
+	const std::vector<std::string> expected_calls{
+		"register action",
+		"register action hook",
+		"register menu item",
+		"register keyboard accelerator",
+		"register dockable panel",
+		"unregister dockable panel",
+		"unregister keyboard accelerator",
 		"unregister menu item",
 		"unregister action hook",
 		"unregister action"

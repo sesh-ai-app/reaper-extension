@@ -21,6 +21,7 @@ import { useTranslation } from 'react-i18next';
 import type { AgentResponseView } from '../bridge/payloads';
 import { MarkdownContent } from './markdown-content';
 import { ResponseCompletenessNotice } from './response-completeness-notice';
+import './streaming-response.css';
 
 export interface StreamingResponseProps {
 	/**

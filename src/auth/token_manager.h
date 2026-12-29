@@ -459,7 +459,11 @@ namespace sesh_ai::auth
 		//
 		// Clears whatever was held first, so a re-sign-in never leaves a stale token
 		// reachable and a second call cannot reuse the first call's verifier.
-		operation_outcome begin_sign_in()
+		//
+		// `login_hint` is the remembered email (requirement 17.16), or empty for none. It
+		// only prefills the username field and narrows no sign-in method (17.3); see
+		// `build_authorization_url`. The manager keeps no copy of it beyond the URL.
+		operation_outcome begin_sign_in(std::string_view login_hint = {})
 		{
 			clear_all_secrets();
 
@@ -501,7 +505,8 @@ namespace sesh_ai::auth
 					true);
 			}
 
-			const std::string url = build_authorization_url(configuration_, pair->code_challenge, *nonce);
+			const std::string url =
+				build_authorization_url(configuration_, pair->code_challenge, *nonce, login_hint);
 
 			if (!login_page_.present_authorization_page(url))
 			{
@@ -520,7 +525,8 @@ namespace sesh_ai::auth
 		}
 
 		// The authorization URL currently showing. Carries the code challenge, never the
-		// verifier — public by design, safe to log, and the suite checks that.
+		// verifier, and the suite checks that. Not to be logged whole: with a remembered
+		// email it carries that email as `login_hint` (requirement 17.16).
 		const std::string& authorization_url() const { return authorization_url_; }
 
 		// Whether a navigation the browser observed is the redirect that ends the flow.

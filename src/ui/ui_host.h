@@ -120,18 +120,19 @@
 // ---------------------------------------------------------------------------
 // The platform-specific work is configuration, so it is data
 //
-// Requirement 15.7's three concerns — helper process signing on macOS, loader placement
-// on Windows, process sandboxing on Linux — are packaging and launch arrangements, not
-// logic. `CefPlatformConfiguration` states them per platform so that they are at least
-// assertable and so that the packaging work (task 21.x) reads them from one place
-// instead of rediscovering them.
+// Requirement 15.7's concerns — helper process signing on macOS, loader placement on
+// Windows, and whether CEF's process sandbox runs — are packaging and launch
+// arrangements, not logic. `CefPlatformConfiguration` states them per platform so that
+// they are at least assertable and so that the packaging work (task 21.x) reads them
+// from one place instead of rediscovering them. The sandbox is off on every platform;
+// `CefPlatformConfiguration::process_sandbox_enabled` says why.
 //
 // What genuinely cannot be verified here, and is named so it is not mistaken for
 // covered: that the helper bundles are signed with entitlements CEF accepts, that
 // `libcef.dll` is found by the Windows loader from REAPER's `UserPlugins` directory,
-// that `chrome-sandbox` has its setuid bit on a real install, and that
-// `CefShutdown` returns cleanly. All four need a CEF distribution and a running REAPER.
-// They are manual test sessions, as design.md's "Not coverable this way" section says.
+// and that `CefShutdown` returns cleanly. All three need a CEF distribution and a
+// running REAPER. They are manual test sessions, as design.md's "Not coverable this
+// way" section says.
 
 #ifndef SESH_AI_UI_UI_HOST_H
 #define SESH_AI_UI_UI_HOST_H
@@ -1260,11 +1261,54 @@ namespace sesh_ai::ui {
 		// `browser_subprocess_path` is always set, and the name is never empty.
 		std::string subprocess_executable_name;
 
-		// macOS and Linux sandbox the renderer; Windows cannot from here. The Windows
-		// sandbox has to be initialized in the host executable's entry point, which
-		// belongs to REAPER — so the honest value is false rather than a setting that
-		// looks enabled and is not.
+		// False on every platform, and `CefPanelBrowserHost::initialize_cef` passes it to
+		// CEF as `no_sandbox`. A field rather than a constant so the decision is asserted
+		// beside the other platform facts, and so turning it back on for one platform is
+		// a visible change that the suite and the helper build both notice.
+		//
+		// Chromium's process sandbox assumes it owns the host process and the bundle or
+		// install directory that process came from. Inside REAPER it owns neither: the
+		// host is REAPER's executable, and the extension's files are in REAPER's
+		// `UserPlugins` directory.
+		//
+		//   - macOS: a sandboxed helper is only allowed to read the host's main bundle,
+		//     which is REAPER.app, so it cannot load the CEF framework from `UserPlugins`
+		//     and the renderer never starts. Confirmed in Chromium 154's sandbox source
+		//     and with a scratch host that kept the CEF files outside its own bundle.
+		//   - Windows: the sandbox has to be set up in the host executable's entry point,
+		//     which is REAPER's.
+		//   - Linux: where unprivileged user namespaces are unavailable, Chromium needs
+		//     `chrome-sandbox` owned by root with the setuid bit, next to the host
+		//     executable. An extension unpacked into a producer's `UserPlugins` can
+		//     arrange neither, so the build no longer ships it.
+		//
+		// What constrains the renderer instead is what the browser is given to load and
+		// the request handler in `ui/cef_browser_host.cpp`. The UI Host only ever points
+		// the browser at the extension's own `file://` page and the Cognito managed login
+		// page. The handler keeps the `file://` page off the network, keeps a remote page
+		// off local files and off plain `http`, and stops the sign-in redirect URI
+		// (`evaluate_resource_request` above, `ui/request_policy.h`). It does not limit
+		// which `https` hosts a remote page may load from or navigate to. The helper is
+		// built without CEF's sandbox support on macOS and Linux to match (`USE_SANDBOX`
+		// in `CMakeLists.txt`).
 		bool process_sandbox_enabled = false;
+
+		// Chromium switches added to the browser process's command line, without the
+		// leading `--`. `CefPanelBrowserHost` appends each in
+		// `CefApp::OnBeforeCommandLineProcessing` for the browser process (an empty
+		// process type; include/cef_app.h at the pin), which runs before CEF and
+		// Chromium read the command line. It is the mechanism CEF's own cefclient uses
+		// for this switch (`ClientAppBrowser::OnBeforeCommandLineProcessing` in
+		// tests/shared/browser/client_app_browser.cc). The browser process is REAPER's.
+		//
+		// macOS: `use-mock-keychain`. Chromium's OSCrypt reads its "Chromium Safe
+		// Storage" key from the login keychain in the browser process, and the keychain
+		// asks the producer whether REAPER may read it: a prompt naming REAPER, for a
+		// key the extension never needs. The profile is in memory (`cache_path` in
+		// `ui/cef_browser_host.h`), so nothing is ever encrypted to disk with it. The
+		// mock keychain answers with a fixed in-process key and never touches the real
+		// one.
+		std::vector<std::string> browser_process_switches;
 
 		// macOS. The helper processes are separate `.app` bundles beside the extension
 		// binary, and each one carries its own code signature. There is no outer bundle
@@ -1300,12 +1344,6 @@ namespace sesh_ai::ui {
 		// `entry/cef_framework_location.h` resolves it.
 		bool loader_must_sit_beside_extension_binary = false;
 		std::string loader_file_name;
-
-		// Linux. The sandbox is entered through a setuid helper binary. Without it CEF
-		// either refuses to start the renderer or runs it unsandboxed, and the second
-		// is worse than the first because it is silent.
-		bool process_sandbox_requires_setuid_helper = false;
-		std::string sandbox_helper_file_name;
 	};
 
 	inline CefPlatformConfiguration cef_platform_configuration_for(HostPlatform platform)
@@ -1327,23 +1365,22 @@ namespace sesh_ai::ui {
 			configuration.main_bundle_name = "Sesh AI Helper.app";
 			configuration.subprocess_executable_name =
 				"Sesh AI Helper.app/Contents/MacOS/Sesh AI Helper";
-			configuration.process_sandbox_enabled = true;
+			configuration.browser_process_switches = {"use-mock-keychain"};
 			break;
 
 		case HostPlatform::windows:
 			configuration.loader_must_sit_beside_extension_binary = true;
 			configuration.loader_file_name = "libcef.dll";
 			configuration.subprocess_executable_name = "sesh_ai_cef_helper.exe";
-			configuration.process_sandbox_enabled = false;
 			break;
 
 		case HostPlatform::linux:
-			configuration.process_sandbox_requires_setuid_helper = true;
-			configuration.sandbox_helper_file_name = "chrome-sandbox";
 			configuration.subprocess_executable_name = "sesh_ai_cef_helper";
-			configuration.process_sandbox_enabled = true;
 			break;
 		}
+
+		// The same on all three; the field's comment says why.
+		configuration.process_sandbox_enabled = false;
 
 		return configuration;
 	}

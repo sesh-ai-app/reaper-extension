@@ -30,6 +30,7 @@
 #include <memory>
 #include <string>
 #include <utility>
+#include <vector>
 
 #include <auth/secret_string.h>
 #include <entry/cef_framework_location.h>
@@ -131,6 +132,21 @@ namespace sesh_ai::entry {
 		// the creator and read by the plugin entry for the log line — the creator's own
 		// return is a bool, which cannot carry a reason.
 		std::string last_failure_reason;
+
+		// `CefPanelBrowserHost::initialization_notice`: something CEF's initialization
+		// worked around or could not, which is not a failure. Written by the creator,
+		// and written to the log and cleared by the plugin entry, so it appears once.
+		std::string initialization_notice;
+
+		// `CefPanelBrowserHost::take_diagnostic_lines`, moved here by the pump: a main-frame
+		// load error, a cancelled navigation, or a refused request, none quoting a URL.
+		// Written to the log and cleared by the plugin entry after each pump.
+		std::vector<std::string> diagnostic_lines;
+
+		// `CefPanelBrowserHost::shutdown_notice`, for teardown step four to log after the
+		// UI Host has shut CEF down and before the host is destroyed. Empty until a host
+		// exists. Captures the host by raw pointer, for the reason the pump does.
+		std::function<std::string()> read_shutdown_notice;
 	};
 
 	// What installing the creator produced.
@@ -206,8 +222,9 @@ namespace sesh_ai::entry {
 	// The CEF runtime layout is built here from the resolutions rather than passed in,
 	// so a path and the decision about whether it exists cannot come from two places.
 	// The resource, locale, and cache paths stay empty: CEF's defaults find the first
-	// two in this layout (`ui/cef_browser_host.h` says how), and the cache path is
-	// task 27.1's.
+	// two in this layout (`ui/cef_browser_host.h` says how), and an empty cache path is
+	// the in-memory profile (requirements 17.7, 26.7). CEF's `root_cache_path` is not
+	// part of the layout; the browser host creates it per load.
 	inline PanelBrowserInstallation install_panel_browser_creator(
 		const ApplicationAssetDirectoryResolution& application_assets,
 		const CefSubprocessHelperResolution& subprocess_helper,

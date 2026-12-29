@@ -19,10 +19,10 @@
 // real `https` URL. Both directions are checked: a local page must not reach the
 // network, and the sign-in navigation must not be pointed at a local path.
 //
-// **Platform configuration.** Requirement 15.7's three concerns are packaging, not
-// logic, so they are asserted as data. What cannot be checked without a CEF
-// distribution — that the helper bundles are signed acceptably, that the Windows loader
-// is found, that `chrome-sandbox` is setuid, that shutdown returns cleanly — is named in
+// **Platform configuration.** Requirement 15.7's concerns are packaging, not logic, so
+// they are asserted as data. What cannot be checked without a CEF distribution — that
+// the helper bundles are signed acceptably, that the Windows loader is found, that
+// shutdown returns cleanly — is named in
 // `ui/ui_host.h` and left to a manual test session, as design.md's coverage section
 // says.
 
@@ -974,6 +974,12 @@ TEST_CASE("every platform gets its own process and its own subprocess binary", "
 		// The extension is a shared library inside REAPER, so CEF cannot re-execute the
 		// host binary to make a renderer. Every platform ships its own helper.
 		CHECK_FALSE(configuration.subprocess_executable_name.empty());
+
+		// Off everywhere: Chromium's sandbox assumes it owns the host process and its
+		// bundle or install, and inside REAPER it owns neither. The helper is built
+		// without CEF's sandbox support on macOS and Linux to match, so turning this
+		// back on for one platform has to change that build as well.
+		CHECK_FALSE(configuration.process_sandbox_enabled);
 	}
 }
 
@@ -987,11 +993,14 @@ TEST_CASE("each platform carries its own CEF concern and not the others'", "[ui]
 		CHECK(configuration.helper_processes_require_individual_code_signatures);
 		CHECK(configuration.helper_process_bundle_names.size() == 5);
 		CHECK(configuration.framework_bundle_name == "Chromium Embedded Framework.framework");
-		CHECK(configuration.process_sandbox_enabled);
 
-		// Not Windows' concern and not Linux's.
+		// The browser process is REAPER's, and without the mock keychain Chromium asks
+		// the producer to let REAPER read "Chromium Safe Storage". Exactly this switch,
+		// so nothing else rides along unnoticed.
+		CHECK(configuration.browser_process_switches == std::vector<std::string>{"use-mock-keychain"});
+
+		// Not Windows' concern.
 		CHECK_FALSE(configuration.loader_must_sit_beside_extension_binary);
-		CHECK_FALSE(configuration.process_sandbox_requires_setuid_helper);
 	}
 
 	SECTION("Windows — the loader beside the extension binary")
@@ -1002,25 +1011,22 @@ TEST_CASE("each platform carries its own CEF concern and not the others'", "[ui]
 		CHECK(configuration.loader_must_sit_beside_extension_binary);
 		CHECK(configuration.loader_file_name == "libcef.dll");
 
-		// The sandbox has to be initialized in the host executable's entry point, and
-		// that executable is REAPER's. False rather than a setting that looks enabled.
-		CHECK_FALSE(configuration.process_sandbox_enabled);
-
 		CHECK_FALSE(configuration.helper_processes_require_individual_code_signatures);
 		CHECK(configuration.helper_process_bundle_names.empty());
+		// The keychain is macOS's.
+		CHECK(configuration.browser_process_switches.empty());
 	}
 
-	SECTION("Linux — the setuid sandbox helper")
+	SECTION("Linux — the helper beside libcef.so, and nothing else to place")
 	{
 		const CefPlatformConfiguration configuration =
 			cef_platform_configuration_for(HostPlatform::linux);
 
-		CHECK(configuration.process_sandbox_requires_setuid_helper);
-		CHECK(configuration.sandbox_helper_file_name == "chrome-sandbox");
-		CHECK(configuration.process_sandbox_enabled);
+		CHECK(configuration.subprocess_executable_name == "sesh_ai_cef_helper");
 
 		CHECK_FALSE(configuration.loader_must_sit_beside_extension_binary);
 		CHECK(configuration.framework_bundle_name.empty());
+		CHECK(configuration.browser_process_switches.empty());
 	}
 }
 

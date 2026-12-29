@@ -63,3 +63,28 @@ If any setting is missing or invalid, or the file is malformed, the extension do
 connect for the rest of that REAPER session. The chat panel shows "Sesh AI is not configured" with
 the list of problems, and the extension writes one log line naming each problem and the full path
 of the settings file it looked for. Neither shows a setting's value.
+
+## Developer notes
+
+### Inspecting the panel with Chrome DevTools
+
+Set `SESH_AI_CEF_REMOTE_DEBUGGING_PORT` to a port from 1024 to 65535 in REAPER's environment
+before starting REAPER. The panel's browser then serves Chrome's remote debugging protocol on
+`127.0.0.1` at that port. It is an environment variable only: it is not a key in the settings
+file, and remote debugging is off when it is unset, empty, or not a valid port.
+
+On macOS, start REAPER from Terminal so it inherits the variable:
+
+```sh
+SESH_AI_CEF_REMOTE_DEBUGGING_PORT=9222 /Applications/REAPER.app/Contents/MacOS/REAPER
+```
+
+Open the panel, then in Chrome go to `chrome://inspect/#devices`, choose **Configure…** next to
+"Discover network targets", add `localhost:9222`, and choose **inspect** under the panel's page.
+The Console shows script errors and refused loads, and the Network tab shows what the page
+requested.
+
+The extension logs a warning when the panel first opens with the variable set, because anything running on the
+machine can read and drive the panel's page while the port is open, including what you type into
+the sign-in page. Sign-in tokens are held by the extension, not the page. Unset the variable when
+you are done.

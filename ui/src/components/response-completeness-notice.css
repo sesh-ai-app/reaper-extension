@@ -1,0 +1,18 @@
+/* A response that may be missing text. The fragment numbers are technical values. */
+.response-completeness-notice {
+	display: flex;
+	flex-direction: column;
+	gap: 0.125rem;
+	padding: 0.375rem 0.625rem;
+	border: 1px solid var(--sesh-border);
+	border-left: 3px solid var(--sesh-eggplant);
+	border-radius: 6px;
+	background: var(--sesh-surface);
+	font-size: 0.8125rem;
+}
+
+.response-completeness-notice__sequences {
+	color: var(--sesh-text-muted);
+	font-family: var(--sesh-font-mono);
+	font-size: 0.75rem;
+}

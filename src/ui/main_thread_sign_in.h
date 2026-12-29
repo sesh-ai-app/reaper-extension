@@ -78,6 +78,7 @@
 #include <transport/schema_validator.h>
 #include <ui/bridge_publishers.h>
 #include <ui/bridge_serialisation.h>
+#include <ui/browser_diagnostics.h>
 #include <ui/login_page_presenter.h>
 #include <ui/sign_in_view.h>
 #include <ui/ui_host.h>
@@ -125,7 +126,12 @@ namespace sesh_ai::ui {
 		BeginSignInPoster post_begin_sign_in;
 		RedirectObservedPoster post_redirect_observed;
 
+		// Lines about something that did not work.
 		BridgeLogLineWriter write_log_line;
+
+		// Routine lines: the panel was shown the sign-in page, or returned to the
+		// application. Empty means they go to `write_log_line`.
+		BridgeLogLineWriter write_information_line;
 
 		// The Extension Settings' problem list, resolved once at load.
 		std::vector<entry::SettingProblem> setting_problems;
@@ -244,6 +250,7 @@ namespace sesh_ai::ui {
 			post_begin_sign_in_{std::move(dependencies.post_begin_sign_in)},
 			post_redirect_observed_{std::move(dependencies.post_redirect_observed)},
 			write_log_line_{std::move(dependencies.write_log_line)},
+			write_information_line_{std::move(dependencies.write_information_line)},
 			setting_problem_reported_{!dependencies.setting_problems.empty()},
 			current_view_{build_sign_in_view(
 				auth::authentication_state::signed_out,
@@ -412,6 +419,17 @@ namespace sesh_ai::ui {
 
 				report.navigation_performed = returned.created;
 
+				// One line per navigation applied, so a panel left blank afterwards can
+				// be told apart from a navigation that never happened. The application's
+				// own `file://` URL carries nothing secret, but goes through
+				// `url_for_log` like every other URL in the log.
+				if (returned.created) {
+					write_information(
+						"Returned the panel to the application at "
+						+ url_for_log(returned.loaded_url, UrlLogDetail::scheme_host_and_path) + "."
+					);
+				}
+
 				// A dismissal with no browser is harmless and expected (see
 				// `ui/login_page_presenter.h`), so only a refusal from a browser that
 				// exists is worth a line.
@@ -441,6 +459,15 @@ namespace sesh_ai::ui {
 			const SignInNavigationOutcome navigated = ui_host_.navigate_to_sign_in(sign_in_url.url);
 
 			report.navigation_performed = navigated.navigated;
+
+			// Scheme and host only: the query carries the state nonce and the PKCE
+			// challenge.
+			if (navigated.navigated) {
+				write_information(
+					"Showing the sign-in page at "
+					+ url_for_log(navigated.navigated_url, UrlLogDetail::scheme_and_host) + "."
+				);
+			}
 
 			if (!navigated.navigated) {
 				write_log(
@@ -539,6 +566,17 @@ namespace sesh_ai::ui {
 			}
 		}
 
+		void write_information(std::string_view line)
+		{
+			if (write_information_line_) {
+				write_information_line_(line);
+
+				return;
+			}
+
+			write_log(line);
+		}
+
 		SignInSlot& sign_in_slot_;
 		UiHost& ui_host_;
 		PanelBrowserPresence& panel_browser_presence_;
@@ -547,6 +585,7 @@ namespace sesh_ai::ui {
 		BeginSignInPoster post_begin_sign_in_;
 		RedirectObservedPoster post_redirect_observed_;
 		BridgeLogLineWriter write_log_line_;
+		BridgeLogLineWriter write_information_line_;
 		const bool setting_problem_reported_;
 
 		SignInView current_view_;

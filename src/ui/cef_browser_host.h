@@ -24,8 +24,16 @@
 //     `CefShutdown` are process-wide, and REAPER may load and unload an extension
 //     during one run. So this object refuses a second initialization rather than
 //     attempting one, and `shut_down_cef` is idempotent.
-//   - **The Windows sandbox cannot be enabled from here.** It has to be set up in the
-//     host executable's entry point, which belongs to REAPER.
+//   - **CEF's process sandbox is off on every platform.** Chromium's sandbox assumes it
+//     owns the host process and its bundle or install, and inside REAPER it owns
+//     neither. `CefPlatformConfiguration::process_sandbox_enabled` has the evidence.
+//   - **CEF gets a directory of its own for each load.** `CefInitialize` and
+//     `CefShutdown` bracket a fresh `root_cache_path` that no other REAPER or CEF
+//     application shares (`ui/cef_root_cache_directory.h`).
+//   - **The browser process is REAPER's, so Chromium's keychain use is too.** On macOS
+//     the browser process runs with `use-mock-keychain`, so producers are never asked
+//     to let REAPER read "Chromium Safe Storage"
+//     (`CefPlatformConfiguration::browser_process_switches`).
 //   - **The message loop differs per platform.** Windows supports CEF's
 //     multi-threaded message loop, which is what keeps the panel responsive
 //     independently of REAPER's main thread (requirements 15.5, 22.4). macOS and Linux
@@ -48,11 +56,14 @@
 #define SESH_AI_UI_CEF_BROWSER_HOST_H
 
 #include <auth/secret_string.h>
+#include <ui/cef_root_cache_directory.h>
+#include <ui/panel_browser_layout.h>
 #include <ui/ui_host.h>
 
 #include <functional>
 #include <memory>
 #include <string>
+#include <vector>
 
 namespace sesh_ai::ui {
 
@@ -94,21 +105,26 @@ namespace sesh_ai::ui {
 		// CEF's `locales` directory. Empty for the same reasons.
 		std::string locales_directory;
 
-		// Where Chromium would keep its profile on disk. Deliberately left empty on every
-		// platform, which CEF treats as an in-memory profile (requirements 17.7, 26.7). A
-		// profile on disk would keep the managed login page's session cookies across
-		// launches, so a launch could sign in without the producer, against 17.7's fresh
-		// sign-in on every launch, and it would put credential-adjacent material on disk,
-		// against 17.4. The cost is that the React assets are read from `file://` again on
-		// each launch, which is negligible. Kept as a field so the decision is visible
-		// where the other paths are, and so `initialize_cef` has one place that reads it.
+		// CEF's `cache_path`: where Chromium would keep the browser's profile on disk.
+		// Deliberately left empty on every platform, which CEF treats as an in-memory
+		// profile (requirements 17.7, 26.7). A profile on disk would keep the managed
+		// login page's session cookies across launches, so a launch could sign in
+		// without the producer, against 17.7's fresh sign-in on every launch, and it
+		// would put credential-adjacent material on disk, against 17.4. The cost is that
+		// the React assets are read from `file://` again on each launch, which is
+		// negligible. Kept as a field so the decision is visible where the other paths
+		// are, and so `initialize_cef` has one place that reads it.
+		//
+		// Not `root_cache_path`, which is a different setting: the directory for CEF's
+		// installation-wide data and the parent of any disk profile. That one is never
+		// empty; `CefPanelBrowserHost` creates it per load (`ui/cef_root_cache_directory.h`).
+		// A non-empty value here would have to be inside it.
 		std::string cache_path;
 
-		// Linux only: the setuid sandbox helper. Nothing reads it, because CEF has no
-		// setting for it: Chromium looks for `chrome-sandbox` beside the host
-		// executable, which is REAPER's, or at `CHROME_DEVEL_SANDBOX`. `CMakeLists.txt`
-		// records what that means for the install layout.
-		std::string sandbox_helper_path;
+		// CEF's `remote_debugging_port`, zero for off, which it is unless a developer set
+		// `SESH_AI_CEF_REMOTE_DEBUGGING_PORT` (`ui/cef_remote_debugging.h`). Chromium's
+		// DevTools server then listens on 127.0.0.1 only.
+		int remote_debugging_port = 0;
 	};
 
 	// The `BrowserHost` CEF actually backs.
@@ -149,6 +165,17 @@ namespace sesh_ai::ui {
 		// Empty until something failed. The plugin entry logs it and shows the panel an
 		// error rather than an empty browser.
 		const std::string& failure_reason() const;
+
+		// Something `initialize_cef` worked around or could not, whether or not CEF then
+		// initialized. Empty otherwise. Today only the macOS compatibility-mode sysctl
+		// (`ui/system_version_compatibility.h`) and the sweep of CEF data directories left
+		// by a crash (`ui/cef_root_cache_directory.h`) write it. The plugin entry logs it
+		// once.
+		const std::string& initialization_notice() const;
+
+		// Something `shut_down_cef` could not do after CEF itself shut down: today, remove
+		// this load's CEF data directory. Empty otherwise. The plugin entry logs it.
+		const std::string& shutdown_notice() const;
 
 		// Call from the main-thread timer tick, on every platform.
 		//
@@ -202,6 +229,23 @@ namespace sesh_ai::ui {
 		// finished loading in the main frame since the previous call (requirement 30.5).
 		bool take_application_page_loaded();
 
+		// Measures the panel's client area, on the main thread, when `create_browser` is
+		// called, so the browser is created filling the panel
+		// (`ui/panel_browser_layout.h`). Without one, or when it measures nothing, the
+		// browser is created at `unmeasured_panel_browser_view_size`.
+		using PanelClientAreaReader = std::function<BrowserViewSize()>;
+
+		void set_panel_client_area_reader(PanelClientAreaReader reader);
+
+		// Main thread, once per tick. True once, on the first call after `OnAfterCreated`,
+		// which is when the browser's view is inside the panel and can be fitted to it.
+		bool take_browser_created();
+
+		// Main thread, once per tick. The diagnostic lines the callbacks posted since the
+		// previous call (`ui/bridge_hand_off.h`), for the plugin entry to log. None
+		// quotes a URL.
+		std::vector<std::string> take_diagnostic_lines();
+
 		// The function the React application installs on `window` and the extension
 		// calls into. One name, stated once, so the C++ and TypeScript sides cannot
 		// disagree about it.
@@ -240,7 +284,11 @@ namespace sesh_ai::ui {
 		CefPlatformConfiguration platform_configuration_;
 		MessageFromJavascriptHandler message_from_javascript_handler_;
 		InterceptedRedirectHandler intercepted_redirect_handler_;
+		PanelClientAreaReader panel_client_area_reader_;
+		CefRootCacheDirectory root_cache_directory_;
 		std::string failure_reason_;
+		std::string initialization_notice_;
+		std::string shutdown_notice_;
 		bool cef_initialized_ = false;
 		bool cef_shut_down_ = false;
 	};

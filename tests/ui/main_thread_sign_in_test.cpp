@@ -95,6 +95,32 @@ TEST_CASE("a pending navigation is performed on the panel's browser", "[ui][main
 	CHECK_FALSE(harness.ui_host.showing_sign_in_page());
 }
 
+TEST_CASE("each navigation applied is logged once as information, without the sign-in page's query", "[ui][main_thread_sign_in]")
+{
+	MainThreadSignInHarness harness;
+
+	harness.create_browser();
+	harness.publish();
+
+	harness.sign_in_slot.write_navigation_to_sign_in_page(sign_in_page_url);
+	harness.publish();
+
+	REQUIRE(harness.information_lines.size() == 1);
+	CHECK(harness.information_lines.back() == "Showing the sign-in page at https://auth.sesh-ai.example.invalid.");
+
+	harness.sign_in_slot.write_return_to_application();
+	harness.publish();
+
+	REQUIRE(harness.information_lines.size() == 2);
+	CHECK(harness.information_lines.back() == "Returned the panel to the application at file:///opt/sesh-ai/ui/index.html.");
+
+	// Routine, so nothing went to the writer for lines about something that failed.
+	CHECK(harness.log_lines.empty());
+
+	CHECK_FALSE(any_line_contains(harness.information_lines, "nonce-value"));
+	CHECK_FALSE(any_line_contains(harness.information_lines, "challenge"));
+}
+
 TEST_CASE("a sign-in page that is not https is not navigated to, and its URL is not logged", "[ui][main_thread_sign_in]")
 {
 	MainThreadSignInHarness harness;

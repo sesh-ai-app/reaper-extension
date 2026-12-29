@@ -282,6 +282,78 @@ TEST_CASE("expired_token then the close notification schedules exactly one attem
 }
 
 // ---------------------------------------------------------------------------
+// Connection lines — one per change, host only, no token
+// ---------------------------------------------------------------------------
+
+TEST_CASE("the worker writes one line when the socket connects, drops, and has a reconnection scheduled", "[transport][network_worker]")
+{
+	NetworkWorkerHarness harness;
+	sign_in_and_connect(harness);
+
+	const std::vector<std::string> connected = harness.log_lines_containing("Connected to the server");
+	REQUIRE(connected.size() == 1);
+	CHECK(connected.front() == "Connected to the server at sesh-ai.example.invalid.");
+
+	harness.post(SocketDisconnectedItem{});
+	harness.run_until_inbox_is_empty();
+
+	const std::vector<std::string> disconnected = harness.log_lines_containing("Disconnected from the server");
+	REQUIRE(disconnected.size() == 1);
+	CHECK(disconnected.front() == "Disconnected from the server at sesh-ai.example.invalid: network_or_timeout.");
+
+	const std::vector<std::string> scheduled = harness.log_lines_containing("Scheduled a reconnection");
+	REQUIRE(scheduled.size() == 1);
+	const std::string expected_delay =
+		" in " + std::to_string(harness.transport_client.status().reconnection_delay.count()) + " ms ";
+	CHECK(scheduled.front().find(expected_delay) != std::string::npos);
+	CHECK(scheduled.front().find("consecutive failed attempts: 1") != std::string::npos);
+
+	// Passes that change nothing write nothing more.
+	harness.run_pass();
+	harness.run_pass();
+	CHECK(harness.log_lines_containing("Scheduled a reconnection").size() == 1);
+	CHECK(harness.log_lines_containing("Disconnected from the server").size() == 1);
+
+	// The reconnection comes due, its handshake starts, and the server accepts it.
+	harness.clock.advance(std::chrono::minutes{5});
+	harness.run_pass();
+	harness.accept_handshake();
+	CHECK(harness.log_lines_containing("Connected to the server").size() == 2);
+
+	for (const std::string& line : harness.log_lines) {
+		CAPTURE(line);
+		CHECK(line.find(sesh_ai::tests::example_access_token) == std::string::npos);
+	}
+}
+
+TEST_CASE("a disconnect for an expired token names the server's code and schedules nothing", "[transport][network_worker]")
+{
+	NetworkWorkerHarness harness;
+	sign_in_and_connect(harness);
+
+	harness.token_endpoint.scripted_responses.push_back(
+		successful_token_response(3600, sesh_ai::tests::example_rotated_access_token)
+	);
+
+	nlohmann::json payload = nlohmann::json::object();
+	payload["code"] = "expired_token";
+	harness.post(InboundEnvelopeTextItem{NetworkWorkerHarness::inbound_envelope_text("error:authentication", payload)});
+	harness.run_until_inbox_is_empty();
+
+	const std::vector<std::string> disconnected = harness.log_lines_containing("Disconnected from the server");
+	REQUIRE(disconnected.size() == 1);
+	CHECK(disconnected.front()
+		== "Disconnected from the server at sesh-ai.example.invalid: invalid_or_expired_token (server code expired_token).");
+	CHECK(harness.log_lines_containing("Scheduled a reconnection").empty());
+
+	for (const std::string& line : harness.log_lines) {
+		CAPTURE(line);
+		CHECK(line.find(sesh_ai::tests::example_access_token) == std::string::npos);
+		CHECK(line.find(sesh_ai::tests::example_rotated_access_token) == std::string::npos);
+	}
+}
+
+// ---------------------------------------------------------------------------
 // Requirement 17.11 — the 10-minute deadline
 // ---------------------------------------------------------------------------
 

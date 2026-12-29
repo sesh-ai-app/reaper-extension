@@ -9,6 +9,7 @@
 #define SESH_AI_ENTRY_REAPER_PANEL_WINDOW_H
 
 #include <entry/panel_window.h>
+#include <ui/panel_browser_layout.h>
 
 namespace sesh_ai::entry {
 
@@ -26,6 +27,16 @@ namespace sesh_ai::entry {
 	// registration table, which `DockablePanel::open` is handed by the action hook in
 	// `entry/plugin_entry.cpp`.
 	PanelWindowPlatform make_reaper_panel_window_platform(void* module_instance);
+
+	// `GetClientRect` of the panel window, as the size the browser is created at
+	// (`ui/panel_browser_layout.h`). Zero by zero for a null window. Main thread.
+	ui::BrowserViewSize measure_panel_window_client_area(void* window);
+
+	// What the panel's `WM_SIZE` does: every child of the panel, which is CEF's browser
+	// view or window, moved to the origin and sized to the client area. Called once more
+	// on the tick after the browser is created, because its view arrives after the
+	// docker's last `WM_SIZE`. Nothing for a null window. Main thread.
+	void fit_panel_window_children_to_client_area(void* window);
 
 }
 

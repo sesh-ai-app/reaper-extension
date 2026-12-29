@@ -19,7 +19,8 @@
 //     of loads between two ticks call for one resend.
 //
 // Messages and redirects share one queue so the tick sees them in the order CEF
-// produced them.
+// produced them. Beside it, a capped list of diagnostic lines for the log (load errors,
+// cancelled navigations, refused requests), none of which quotes a URL.
 //
 // Written without CEF so the suite can drive it. The decisions it is fed come from
 // `ui/request_policy.h`; `screen_main_frame_navigation` below is `OnBeforeBrowse`
@@ -29,6 +30,7 @@
 #define SESH_AI_UI_BRIDGE_HAND_OFF_H
 
 #include <atomic>
+#include <cstddef>
 #include <mutex>
 #include <string>
 #include <string_view>
@@ -37,6 +39,7 @@
 #include <vector>
 
 #include <auth/secret_string.h>
+#include <ui/browser_diagnostics.h>
 #include <ui/request_policy.h>
 #include <ui/ui_host.h>
 
@@ -109,9 +112,46 @@ namespace sesh_ai::ui {
 			return application_page_loaded_.exchange(false, std::memory_order_acq_rel);
 		}
 
+		// CEF's UI and IO threads. One line for the extension's log: a main-frame load
+		// error, a cancelled navigation, or a refused request. The caller builds it with
+		// `url_for_log` (`ui/browser_diagnostics.h`) and never quotes a URL. Kept apart
+		// from `take_all`'s queue, because nothing about its order relative to messages
+		// and redirects matters to the reader of a log. At most
+		// `maximum_browser_diagnostic_lines` per launch, then one line saying so.
+		void post_diagnostic_line(std::string line)
+		{
+			const std::lock_guard<std::mutex> lock{mutex_};
+
+			if (diagnostic_lines_posted_ > maximum_browser_diagnostic_lines) {
+				return;
+			}
+
+			++diagnostic_lines_posted_;
+
+			if (diagnostic_lines_posted_ > maximum_browser_diagnostic_lines) {
+				diagnostic_lines_.emplace_back(browser_diagnostic_lines_exhausted_line);
+				return;
+			}
+
+			diagnostic_lines_.push_back(std::move(line));
+		}
+
+		// Main thread. Every diagnostic line posted since the last call, oldest first.
+		std::vector<std::string> take_diagnostic_lines()
+		{
+			std::vector<std::string> taken;
+
+			const std::lock_guard<std::mutex> lock{mutex_};
+			taken.swap(diagnostic_lines_);
+
+			return taken;
+		}
+
 	private:
 		std::mutex mutex_;
 		std::vector<BridgeHandOffItem> items_;
+		std::vector<std::string> diagnostic_lines_;
+		std::size_t diagnostic_lines_posted_ = 0;
 		std::atomic<bool> application_page_loaded_{false};
 	};
 

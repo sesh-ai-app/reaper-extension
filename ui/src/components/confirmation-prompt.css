@@ -1,0 +1,103 @@
+/*
+ * The confirmation decision, directly above the prompt box. An eggplant border marks it as
+ * the selected surface (guide section 3); Approve is the green primary action and Reject
+ * the quiet one beside it. Risk and the countdown are readouts, so mono. Capped in height
+ * and scrolled inside itself, so a short dock keeps both buttons and the prompt box.
+ */
+
+.confirmation-prompt,
+.confirmation-resolution-notice {
+	display: flex;
+	flex-direction: column;
+	gap: 0.3125rem;
+	padding: 0.5rem 0.75rem;
+	border: 1px solid var(--sesh-eggplant);
+	border-radius: 6px;
+	background: var(--sesh-surface);
+}
+
+.confirmation-prompt {
+	max-height: 50vh;
+	overflow-y: auto;
+}
+
+.confirmation-prompt__heading {
+	font-size: 0.9375rem;
+	font-weight: 600;
+}
+
+.confirmation-prompt__summary {
+	font-weight: 500;
+}
+
+.confirmation-prompt__risk,
+.confirmation-prompt__countdown {
+	font-family: var(--sesh-font-mono);
+	font-size: 0.8125rem;
+}
+
+.confirmation-prompt__risk--high {
+	font-weight: 500;
+}
+
+.confirmation-prompt__details-label {
+	color: var(--sesh-text-muted);
+	font-size: 0.75rem;
+	font-weight: 600;
+}
+
+.confirmation-prompt__details {
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+}
+
+.confirmation-prompt__risk-not-reported,
+.confirmation-prompt__description-incomplete,
+.confirmation-prompt__window-explanation,
+.confirmation-prompt__answer-submitted {
+	color: var(--sesh-text-muted);
+	font-size: 0.8125rem;
+}
+
+.confirmation-prompt__answer-refused,
+.confirmation-resolution-notice__contradiction {
+	padding-left: 0.5rem;
+	border-left: 3px solid var(--sesh-eggplant);
+	font-size: 0.8125rem;
+}
+
+/*
+ * Stuck to the bottom of the prompt while its text scrolls, so in a short dock the two
+ * buttons are on screen however long the details are.
+ */
+.confirmation-prompt__actions {
+	position: sticky;
+	bottom: 0;
+	display: flex;
+	flex-wrap: wrap;
+	gap: 0.5rem;
+	margin: 0.125rem -0.75rem -0.5rem;
+	padding: 0.375rem 0.75rem 0.5rem;
+	background: var(--sesh-surface);
+}
+
+.confirmation-resolution-notice {
+	align-items: flex-start;
+	border-color: var(--sesh-border);
+	font-size: 0.8125rem;
+}
+
+.confirmation-resolution-notice__outcome {
+	font-size: 0.875rem;
+	font-weight: 500;
+}
+
+.confirmation-resolution-notice__nothing-was-changed,
+.confirmation-resolution-notice__answering-client {
+	color: var(--sesh-text-muted);
+}
+
+.confirmation-resolution-notice__dismiss {
+	min-height: 1.75rem;
+	padding: 0.1875rem 0.75rem;
+}

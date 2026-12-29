@@ -14,6 +14,7 @@
  */
 
 import { useTranslation } from 'react-i18next';
+import './response-completeness-notice.css';
 
 export interface ResponseCompletenessNoticeProps {
 	/** The presenter's own answer to "is anything still outstanding". */

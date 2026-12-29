@@ -244,7 +244,10 @@ namespace sesh_ai::tests {
 
 		std::size_t begin_sign_in_posts = 0;
 		std::vector<std::string> posted_redirects;
+		// What `write_log_line` received: something that did not work.
 		std::vector<std::string> log_lines;
+		// What `write_information_line` received: routine lines.
+		std::vector<std::string> information_lines;
 		std::size_t publication_requests = 0;
 
 		ui::SignInSlot sign_in_slot;
@@ -261,6 +264,7 @@ namespace sesh_ai::tests {
 				posted_redirects.push_back(redirect_url.reveal());
 			};
 			built.write_log_line = [this](std::string_view line) { log_lines.emplace_back(line); };
+			built.write_information_line = [this](std::string_view line) { information_lines.emplace_back(line); };
 			built.setting_problems = std::move(setting_problems);
 
 			return built;

@@ -22,6 +22,7 @@ using sesh_ai::ui::InterceptedSignInRedirect;
 using sesh_ai::ui::MainFrameNavigation;
 using sesh_ai::ui::ResourceRequestFrame;
 using sesh_ai::ui::ResourceRequestFrameReport;
+using sesh_ai::ui::ResourceRequestType;
 using sesh_ai::ui::is_application_page_load;
 using sesh_ai::ui::requesting_page_url_for;
 using sesh_ai::ui::screen_main_frame_navigation;
@@ -115,24 +116,23 @@ TEST_CASE("bridge hand-off: only a main-frame file:// load is the application pa
 
 TEST_CASE("request policy: the requesting page follows the frame's role in the request", "[ui][request_policy]")
 {
-	const std::string requested_url = "https://sesh-ai.auth.us-east-1.amazoncognito.com/static/login.js";
 
 	ResourceRequestFrameReport subresource;
 	subresource.is_navigation = false;
 	subresource.frame = ResourceRequestFrame::subframe;
 	subresource.frame_url = login_page_url;
 	subresource.parent_frame_url = application_page_url;
-	CHECK(requesting_page_url_for(subresource, requested_url) == login_page_url);
+	CHECK(requesting_page_url_for(subresource, ResourceRequestType::script) == login_page_url);
 
 	ResourceRequestFrameReport subframe_navigation = subresource;
 	subframe_navigation.is_navigation = true;
-	CHECK(requesting_page_url_for(subframe_navigation, requested_url) == application_page_url);
+	CHECK(requesting_page_url_for(subframe_navigation, ResourceRequestType::sub_frame) == application_page_url);
 
-	// The panel moves from its application to the login page and back, so a main-frame
-	// navigation is judged by its target and not by the page it leaves.
+	// A main-frame load is judged by its target (`decide_resource_request`), so the
+	// requesting page reported for it is only the page being left, for the log.
 	ResourceRequestFrameReport main_frame_navigation;
 	main_frame_navigation.is_navigation = true;
 	main_frame_navigation.frame = ResourceRequestFrame::main_frame;
 	main_frame_navigation.frame_url = application_page_url;
-	CHECK(requesting_page_url_for(main_frame_navigation, login_page_url) == login_page_url);
+	CHECK(requesting_page_url_for(main_frame_navigation, ResourceRequestType::main_frame) == application_page_url);
 }

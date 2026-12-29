@@ -7,8 +7,8 @@
 //   Socket.IO io thread   socket connected, socket disconnected, handshake rejected,
 //                         inbound envelope text, certificate refused, outbound
 //                         envelope dropped, inbound envelope refused
-//   Main thread           outbound envelope, begin sign-in, sign out, redirect
-//                         observed, and shut down at teardown step two
+//   Main thread           outbound envelope, begin sign-in, sign out, forget remembered
+//                         email, redirect observed, and shut down at teardown step two
 //   CEF UI thread         token exchange completion
 //
 // An item carries only what its producer saw. Deciding what it means is the worker's
@@ -66,7 +66,14 @@ namespace sesh_ai::transport {
 	// The panel asked to sign in. Whether that is allowed is decided on the worker.
 	struct BeginSignInItem {};
 
+	// An explicit sign-out. Also forgets the remembered sign-in email (requirement 17.16).
+	// The abandoned sign-in deadline is not one of these and forgets nothing.
 	struct SignOutItem {};
+
+	// The producer asked to forget the remembered sign-in email without signing out
+	// (requirement 17.16). Posted by the main thread for a panel control that a later
+	// bridge message carries; see `NetworkWorkerLoop`'s handler.
+	struct ForgetRememberedEmailItem {};
 
 	// A navigation the UI Host intercepted at the redirect URI, carried from the bridge
 	// hand-off. Secret because the query carries the authorization code.
@@ -125,6 +132,7 @@ namespace sesh_ai::transport {
 		OutboundEnvelopeItem,
 		BeginSignInItem,
 		SignOutItem,
+		ForgetRememberedEmailItem,
 		RedirectObservedItem,
 		TokenExchangeCompletionItem,
 		CertificateRefusedItem,

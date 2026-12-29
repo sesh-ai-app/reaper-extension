@@ -211,7 +211,10 @@ namespace sesh_ai::entry {
 		std::string schema_directory;
 
 		// Lines written on the main thread at load and from the tick: `ExtensionLog`.
+		// The first is for something that did not work, the second for routine lines.
+		// An empty information writer sends routine lines to the first.
 		ui::BridgeLogLineWriter write_main_thread_log_line;
+		ui::BridgeLogLineWriter write_main_thread_information_line;
 
 		// Lines written on the Network Worker. See `NetworkThreadLogWriter`.
 		NetworkThreadLogWriter write_network_thread_log_line;

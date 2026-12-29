@@ -40,6 +40,7 @@
 #ifndef SESH_AI_ENTRY_NETWORK_WORKER_COMPOSITION_H
 #define SESH_AI_ENTRY_NETWORK_WORKER_COMPOSITION_H
 
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -113,7 +114,8 @@ namespace sesh_ai::entry {
 		transport::NetworkWorkerInbox& inbox,
 		transport::PayloadSchemaValidator<std::string>* bridge_payload_validator,
 		ui::BridgeLogLineWriter write_log_line,
-		std::vector<SettingProblem> setting_problems)
+		std::vector<SettingProblem> setting_problems,
+		ui::BridgeLogLineWriter write_information_line = {})
 	{
 		ui::MainThreadSignInDependencies dependencies;
 
@@ -123,6 +125,7 @@ namespace sesh_ai::entry {
 			inbox.post(transport::RedirectObservedItem{std::move(redirect_url)});
 		};
 		dependencies.write_log_line = std::move(write_log_line);
+		dependencies.write_information_line = std::move(write_information_line);
 		dependencies.setting_problems = std::move(setting_problems);
 
 		return dependencies;
@@ -169,6 +172,12 @@ namespace sesh_ai::entry {
 		// The suite supplies a fake clock and a wait that returns at once.
 		transport::network_worker_clock_reader read_clock;
 		transport::network_worker_inbox_wait wait_for_inbox;
+
+		// Requirement 17.16. What the main thread read from REAPER's ExtState at load,
+		// validated, and the callable that hands a change back to the main thread
+		// (`RememberedEmailSlot::write` in production). Both may be empty.
+		std::optional<std::string> remembered_email = {};
+		transport::remembered_email_change_publisher publish_remembered_email_change = {};
 	};
 
 	// The Token Manager, the Transport Client, the Envelope Codec, and the loop that owns
@@ -211,7 +220,9 @@ namespace sesh_ai::entry {
 					std::move(dependencies.setting_problems),
 					std::move(dependencies.write_log_line),
 					std::move(dependencies.read_clock),
-					std::move(dependencies.wait_for_inbox)
+					std::move(dependencies.wait_for_inbox),
+					std::move(dependencies.remembered_email),
+					std::move(dependencies.publish_remembered_email_change)
 				}
 			}
 		{

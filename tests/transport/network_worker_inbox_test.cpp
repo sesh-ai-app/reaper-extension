@@ -250,6 +250,7 @@ TEST_CASE("the real inbox is closed by the shut-down item and by no other", "[ne
 	inbox.post(OutboundEnvelopeItem{OutboundEnvelope{"state:prompt", "", {}, ""}});
 	inbox.post(BeginSignInItem{});
 	inbox.post(SignOutItem{});
+	inbox.post(ForgetRememberedEmailItem{});
 	inbox.post(RedirectObservedItem{sesh_ai::auth::secret_string{"https://localhost/callback?code=abc"}});
 	inbox.post(TokenExchangeCompletionItem{7, {}});
 	inbox.post(CertificateRefusedItem{"Refused the TLS certificate presented by example.invalid: certificate has expired."});
@@ -263,7 +264,7 @@ TEST_CASE("the real inbox is closed by the shut-down item and by no other", "[ne
 	// A late completion from the CEF UI thread is dropped by the inbox itself.
 	REQUIRE(inbox.post(TokenExchangeCompletionItem{8, {}}) == inbox_post_outcome::dropped_after_close);
 
-	REQUIRE(inbox.size() == 13);
+	REQUIRE(inbox.size() == 14);
 
 	std::size_t expected_index = 0;
 	while (const auto taken_item = inbox.try_take()) {

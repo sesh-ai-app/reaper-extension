@@ -340,7 +340,9 @@ namespace sesh_ai::tests {
 	// recorders above.
 	class NetworkWorkerHarness {
 	public:
-		explicit NetworkWorkerHarness(std::vector<entry::SettingProblem> setting_problems = {})
+		explicit NetworkWorkerHarness(
+			std::vector<entry::SettingProblem> setting_problems = {},
+			std::optional<std::string> remembered_email_at_load = std::nullopt)
 			: socket_connection{record},
 			token_endpoint{record},
 			login_page{record},
@@ -366,7 +368,7 @@ namespace sesh_ai::tests {
 				inbound_queue,
 				sign_in_slot,
 				completion_slot,
-				make_settings(std::move(setting_problems))
+				make_settings(std::move(setting_problems), std::move(remembered_email_at_load))
 			}
 		{
 		}
@@ -520,6 +522,9 @@ namespace sesh_ai::tests {
 		FakeNetworkWorkerClock clock;
 		std::vector<std::string> log_lines;
 
+		// What the loop handed to the main thread for REAPER's ExtState (requirement 17.16).
+		std::vector<auth::RememberedEmailChange> published_remembered_email_changes;
+
 		// Every deadline a pass waited with, in order. Empty entries are waits with no
 		// timeout.
 		std::vector<std::optional<transport::network_worker_time_point>> waits;
@@ -545,11 +550,17 @@ namespace sesh_ai::tests {
 		TestNetworkWorkerLoop loop;
 
 	private:
-		transport::NetworkWorkerSettings make_settings(std::vector<entry::SettingProblem> setting_problems)
+		transport::NetworkWorkerSettings make_settings(
+			std::vector<entry::SettingProblem> setting_problems,
+			std::optional<std::string> remembered_email_at_load)
 		{
 			transport::NetworkWorkerSettings settings;
 
 			settings.setting_problems = std::move(setting_problems);
+			settings.remembered_email = std::move(remembered_email_at_load);
+			settings.publish_remembered_email_change = [this](auth::RememberedEmailChange change) {
+				published_remembered_email_changes.push_back(std::move(change));
+			};
 			settings.write_log_line = [this](std::string_view line) {
 				log_lines.emplace_back(line);
 				record.record("log " + std::string{line});

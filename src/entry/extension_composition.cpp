@@ -124,6 +124,8 @@
 #include <daw/tools/reaper_track_structure_host.h>
 #include <daw/undo_manager.h>
 #include <entry/network_worker_composition.h>
+#include <entry/reaper_remembered_email_store.h>
+#include <entry/remembered_email_persistence.h>
 #include <entry/tool_payload_codecs.h>
 #include <transport/network_worker_inbox_items.h>
 #include <transport/network_worker_socket_event_receiver.h>
@@ -247,7 +249,14 @@ namespace sesh_ai::entry {
 						}
 					}
 				},
-				socket_event_receiver_{inbox_}
+				socket_event_receiver_{inbox_},
+				remembered_email_slot_{dependencies.request_ui_state_publication},
+				remembered_email_store_{dependencies.plugin_info},
+				remembered_email_persistence_{
+					remembered_email_slot_,
+					remembered_email_store_,
+					write_main_thread_log_line_
+				}
 			{
 				write_schema_bundle_lines(dependencies.schema_directory);
 				compose_network_worker(dependencies);
@@ -258,9 +267,14 @@ namespace sesh_ai::entry {
 				return graph_.message_dispatcher();
 			}
 
+			// The graph's publish step, then the remembered sign-in email's ExtState write,
+			// both on the main thread's tick (requirement 17.16).
 			std::function<void()> ui_state_publisher() override
 			{
-				return graph_.ui_state_publisher();
+				return [publish = graph_.ui_state_publisher(), this] {
+					publish();
+					remembered_email_persistence_.apply_pending_change();
+				};
 			}
 
 			ui::UiHost& ui_host() override { return graph_.ui_host(); }
@@ -460,7 +474,14 @@ namespace sesh_ai::entry {
 						dependencies.settings.problems,
 						write_worker_line,
 						transport::network_worker_clock_reader{},
-						transport::network_worker_inbox_wait{}
+						transport::network_worker_inbox_wait{},
+
+						// Read once, here on the main thread at load, before the worker
+						// thread exists (requirement 17.16).
+						remembered_email_persistence_.load_once(),
+						[&slot = remembered_email_slot_](auth::RememberedEmailChange change) {
+							slot.write(std::move(change));
+						}
 					}
 				);
 
@@ -519,7 +540,8 @@ namespace sesh_ai::entry {
 						inbox_,
 						&schema_text_validator_,
 						write_main_thread_log_line_,
-						dependencies.settings.problems
+						dependencies.settings.problems,
+						dependencies.write_main_thread_information_line
 					)
 				};
 			}
@@ -588,6 +610,13 @@ namespace sesh_ai::entry {
 			ui::CefTokenEndpoint token_endpoint_;
 			auth::PlatformSecureRandomSource random_source_;
 			transport::NetworkWorkerSocketEventReceiver socket_event_receiver_;
+
+			// The remembered sign-in email (requirement 17.16). Before the worker, which
+			// writes into the slot, and destroyed after it. Only the persistence object
+			// holds the store, and it is called on the main thread only.
+			RememberedEmailSlot remembered_email_slot_;
+			ReaperRememberedEmailStore remembered_email_store_;
+			MainThreadRememberedEmailPersistence remembered_email_persistence_;
 
 			// Empty when no worker was composed. See `compose_network_worker`.
 			std::unique_ptr<transport::SocketIoConnection> socket_connection_;

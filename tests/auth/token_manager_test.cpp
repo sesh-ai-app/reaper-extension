@@ -126,6 +126,21 @@ TEST_CASE("beginning a sign-in presents the managed login page", "[auth][token_m
 	REQUIRE_FALSE(fixture.token_manager.usable_access_token().has_value());
 }
 
+TEST_CASE("a login hint given to begin_sign_in reaches the presented URL, and none is added without one", "[auth][token_manager][remembered_email]")
+{
+	// Requirement 17.16.
+	authentication_fixture fixture;
+
+	REQUIRE(fixture.token_manager.begin_sign_in("producer@example.com").succeeded);
+	REQUIRE(fixture.login_page.presented_urls.back().find("&login_hint=producer%40example.com") !=
+		std::string::npos);
+
+	fixture.token_manager.sign_out();
+
+	REQUIRE(fixture.token_manager.begin_sign_in().succeeded);
+	REQUIRE(fixture.login_page.presented_urls.back().find("login_hint") == std::string::npos);
+}
+
 TEST_CASE("the authorization URL never carries the code verifier", "[auth][token_manager]")
 {
 	// The failure that would silently turn S256 back into `plain`: publishing the verifier

@@ -12,17 +12,28 @@
 // sign-in as fallbacks, *regardless of whether the platform authenticator is available*.
 // Cognito honours that by rendering every method the user pool has configured — unless
 // the authorization request tells it not to. `identity_provider` and `idp_identifier`
-// jump straight to one provider; `prompt` and `login_hint` change what the page offers.
+// jump straight to one provider, and `prompt` changes how an existing session is
+// treated. None of the three is ever sent.
 //
-// So the request built here carries exactly seven parameters and no others:
+// So the request built here carries exactly seven parameters, plus `login_hint` when the
+// producer's email is remembered (requirement 17.16), and no others:
 //
 //   response_type  client_id  redirect_uri  scope  state  code_challenge
-//   code_challenge_method
+//   code_challenge_method  [login_hint]
 //
-// There is no configuration field that could add an eighth, and
-// `authorization_url_parameter_names` states the set so the suite asserts it rather than
-// trusting it. That is the whole of requirement 17.3 on this side: the fallbacks are
-// available because nothing here can suppress them.
+// There is no configuration field that could add another, and
+// `authorization_url_parameter_names` and `login_hint_parameter_name` state the set so
+// the suite asserts it rather than trusting it. That is the whole of requirement 17.3 on
+// this side: the fallbacks are available because nothing here can suppress them.
+//
+// `login_hint` does not narrow anything. Cognito's authorize endpoint documentation
+// says that with no `identity_provider` or `idp_identifier` beside it, managed login
+// only fills the username field with the hint
+// (https://docs.aws.amazon.com/cognito/latest/developerguide/authorization-endpoint.html).
+// Every sign-in method stays on the page, and the producer can clear the field and type
+// another email. It is an email, not a secret, but it is personal data, so the URL that
+// carries it is never logged (`ui/browser_diagnostics.h` already names URLs by scheme,
+// host and path only).
 //
 // Passkey-first (requirement 17.2) is not a URL parameter either. It is the user pool's
 // authentication-method configuration plus Chromium's own WebAuthn support inside CEF,
@@ -367,8 +378,9 @@ namespace sesh_ai::auth
 		return decoded;
 	}
 
-	// Exactly the parameters the authorization URL carries, in the order it carries them.
-	// See the header comment for why the set is closed.
+	// Exactly the parameters the authorization URL carries, in the order it carries them,
+	// when no email is remembered. With one, `login_hint_parameter_name` follows them. See
+	// the header comment for why the set is closed.
 	inline std::array<const char*, 7> authorization_url_parameter_names()
 	{
 		return {
@@ -382,14 +394,24 @@ namespace sesh_ai::auth
 		};
 	}
 
+	// The one parameter added after the seven, and only when a remembered email is given
+	// (requirement 17.16). See the header comment for why it narrows nothing.
+	inline constexpr char login_hint_parameter_name[] = "login_hint";
+
 	// The URL the CEF browser is pointed at.
 	//
 	// `code_challenge` is the S256 challenge, never the verifier — the two are different
 	// types precisely so that passing the wrong one does not compile.
+	//
+	// `login_hint` is the remembered email, already validated by
+	// `validated_remembered_email` (`auth/remembered_email.h`). Empty means none, and no
+	// `login_hint` parameter is written at all. Percent-encoded like every other value, so
+	// an `@` or a `+` in the address reaches Cognito as the producer typed it.
 	inline std::string build_authorization_url(
 		const cognito_configuration& configuration,
 		std::string_view code_challenge,
-		std::string_view state_nonce)
+		std::string_view state_nonce,
+		std::string_view login_hint = {})
 	{
 		std::string scope;
 
@@ -412,6 +434,13 @@ namespace sesh_ai::auth
 		url += "&state=" + percent_encode_component(state_nonce);
 		url += "&code_challenge=" + percent_encode_component(code_challenge);
 		url += "&code_challenge_method=" + percent_encode_component(pkce_code_challenge_method);
+
+		if (!login_hint.empty())
+		{
+			url += "&";
+			url += login_hint_parameter_name;
+			url += "=" + percent_encode_component(login_hint);
+		}
 
 		return url;
 	}

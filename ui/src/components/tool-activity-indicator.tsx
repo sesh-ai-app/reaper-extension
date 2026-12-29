@@ -19,6 +19,7 @@
 import { useTranslation } from 'react-i18next';
 
 import type { ConversationState } from '../state/conversation-reducer';
+import './tool-activity-indicator.css';
 
 /** `idle` is nothing in flight: no turn open, or the last one ended. Draw nothing for it. */
 export type ToolActivityPhase = 'idle'

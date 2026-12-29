@@ -41,6 +41,7 @@ import type {
 	ConnectionStateView,
 	RequiredProducerAction,
 } from '../bridge/payloads';
+import './connection-status.css';
 
 /** The line for each state, when the producer has nothing to do about it. */
 const translationKeyForState: Readonly<Record<ConnectionState, string>> = {

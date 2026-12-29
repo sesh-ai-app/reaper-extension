@@ -87,7 +87,18 @@
 //
 // One line per event, through the log seam, from this thread (the extension's log is
 // not safe to call from the io thread, which is why the io thread posts its log items
-// here). No line carries a token, a verifier, an authorization code, or a redirect URL.
+// here). No line carries a token, a verifier, an authorization code, a redirect URL, or
+// the remembered sign-in email.
+//
+// ---------------------------------------------------------------------------
+// The remembered sign-in email (requirement 17.16)
+//
+// The loop holds the email the main thread read from REAPER's ExtState at load and
+// passes it to `begin_sign_in` as `login_hint`. When a sign-in completes, the ID token's
+// `email` claim replaces it if it differs, and the change goes to the main thread through
+// `publish_remembered_email_change`, because ExtState is REAPER's API and is called on
+// the main thread only (`entry/remembered_email_persistence.h`). An explicit sign-out
+// and a forget command clear it the same way. The abandoned sign-in deadline does not.
 // A refused inbound envelope is logged by type, reason, and schema path only, because a
 // validation message can quote the payload, and an inbound payload can carry a stream
 // key.
@@ -95,6 +106,8 @@
 #ifndef SESH_AI_TRANSPORT_NETWORK_WORKER_H
 #define SESH_AI_TRANSPORT_NETWORK_WORKER_H
 
+#include <auth/id_token_email_claim.h>
+#include <auth/remembered_email.h>
 #include <auth/token_exchange_completion_slot.h>
 #include <auth/token_manager.h>
 #include <entry/extension_settings.h>
@@ -267,6 +280,9 @@ namespace sesh_ai::transport {
 	// One line per call, from the worker's thread.
 	using network_worker_log_writer = std::function<void(std::string_view)>;
 
+	// Called on the worker's thread. Must only hand the change to the main thread.
+	using remembered_email_change_publisher = std::function<void(auth::RememberedEmailChange)>;
+
 	// What the loop needs that is not a component it calls into.
 	struct NetworkWorkerSettings {
 		// The Extension Settings' problem list, resolved once at load. While it is
@@ -280,6 +296,15 @@ namespace sesh_ai::transport {
 
 		// Empty means the inbox's own `wait_for_item`.
 		network_worker_inbox_wait wait_for_inbox;
+
+		// The remembered sign-in email the main thread read from REAPER's ExtState at
+		// load, already validated (requirement 17.16). Empty when none is remembered.
+		std::optional<std::string> remembered_email;
+
+		// Writes a change into the Remembered Email slot for the main thread to apply to
+		// ExtState (`entry/remembered_email_persistence.h`). The loop never touches
+		// ExtState itself. Empty means changes are kept in memory only.
+		remembered_email_change_publisher publish_remembered_email_change;
 	};
 
 	template <
@@ -319,7 +344,13 @@ namespace sesh_ai::transport {
 					? std::move(settings.read_clock)
 					: network_worker_clock_reader{[] { return std::chrono::steady_clock::now(); }}
 			},
-			wait_for_inbox_{std::move(settings.wait_for_inbox)}
+			wait_for_inbox_{std::move(settings.wait_for_inbox)},
+			remembered_email_{
+				settings.remembered_email.has_value()
+					? auth::validated_remembered_email(*settings.remembered_email)
+					: std::nullopt
+			},
+			publish_remembered_email_change_{std::move(settings.publish_remembered_email_change)}
 		{
 			if (!wait_for_inbox_) {
 				wait_for_inbox_ = [this](std::optional<time_point> deadline) { inbox_.wait_for_item(deadline); };
@@ -355,6 +386,8 @@ namespace sesh_ai::transport {
 				++handled_item_count_;
 				handle(std::move(*item));
 			}
+
+			write_connection_lines();
 
 			publish_sign_in_view_if_changed();
 
@@ -488,6 +521,7 @@ namespace sesh_ai::transport {
 		void handle_item(HandshakeRejectedItem&& item)
 		{
 			disconnect_already_passed_on_ = false;
+			server_code_for_connection_line_ = item.server_rejection_code;
 			transport_client_.on_handshake_rejected(item.server_rejection_code);
 		}
 
@@ -520,6 +554,7 @@ namespace sesh_ai::transport {
 				const std::string code = read_authentication_error_code(decoded.envelope->payload);
 
 				disconnect_already_passed_on_ = true;
+				server_code_for_connection_line_ = code;
 				transport_client_.on_disconnected(code);
 			}
 
@@ -542,7 +577,11 @@ namespace sesh_ai::transport {
 				return;
 			}
 
-			const auth::operation_outcome started = token_manager_.begin_sign_in();
+			// The remembered email prefills the login page's username field. It narrows no
+			// sign-in method (requirement 17.3; see `build_authorization_url`).
+			const auth::operation_outcome started = token_manager_.begin_sign_in(
+				remembered_email_.has_value() ? std::string_view{*remembered_email_} : std::string_view{}
+			);
 
 			if (!started.succeeded) {
 				sign_in_deadline_.reset();
@@ -566,6 +605,15 @@ namespace sesh_ai::transport {
 			last_failure_.reset();
 
 			write_log("Signed out.");
+
+			// An explicit sign-out is the producer leaving, so the next person at this
+			// REAPER is not shown their email (requirement 17.16).
+			forget_remembered_email();
+		}
+
+		void handle_item(ForgetRememberedEmailItem&&)
+		{
+			forget_remembered_email();
 		}
 
 		void handle_item(RedirectObservedItem&& item)
@@ -584,6 +632,7 @@ namespace sesh_ai::transport {
 			if (completed.succeeded) {
 				last_failure_.reset();
 				write_log("Signed in.");
+				remember_signed_in_email();
 				connect_after_sign_in();
 
 				return;
@@ -666,6 +715,47 @@ namespace sesh_ai::transport {
 			}
 		}
 
+		// Requirement 17.16. The ID token's `email` claim, read without verifying the
+		// token (`auth/id_token_email_claim.h` says why that is safe here), replaces the
+		// remembered email when it differs. A token without a usable claim changes
+		// nothing. The line never names the email.
+		void remember_signed_in_email()
+		{
+			const std::optional<auth::secret_string> id_token = token_manager_.usable_id_token();
+
+			if (!id_token.has_value()) {
+				return;
+			}
+
+			std::optional<std::string> email = auth::email_claim_from_id_token(*id_token);
+
+			if (!email.has_value() || (remembered_email_.has_value() && *remembered_email_ == *email)) {
+				return;
+			}
+
+			remembered_email_ = *email;
+
+			if (publish_remembered_email_change_) {
+				publish_remembered_email_change_(auth::RememberedEmailChange::remember(std::move(*email)));
+			}
+
+			write_log("Remembered the sign-in email for the next sign-in.");
+		}
+
+		// Requirement 17.16. Published whether or not one was held in memory, because the
+		// main thread's delete is idempotent and this way nothing stored can outlive a
+		// forget.
+		void forget_remembered_email()
+		{
+			remembered_email_.reset();
+
+			if (publish_remembered_email_change_) {
+				publish_remembered_email_change_(auth::RememberedEmailChange::forget());
+			}
+
+			write_log("Forgot the remembered sign-in email.");
+		}
+
 		// Requirement 29.8. See the file comment on the sign-in hold.
 		void connect_after_sign_in()
 		{
@@ -720,6 +810,110 @@ namespace sesh_ai::transport {
 			sign_in_slot_.write_view(std::move(view));
 		}
 
+		// ---------------------------------------------------------------
+		// Connection lines
+		// ---------------------------------------------------------------
+
+		// One line when the socket connects, when it stops being connected, when a
+		// reconnection is scheduled, and when reconnecting stops to wait for the
+		// producer. Compared with what the last pass left, so each change is written
+		// once. Each line names the server's host, the Transport Client's classification
+		// of the failure, and the server's error code when it sent one. No line names a
+		// token: the client holds none outside a handshake, and the code is written only
+		// when it has the shape of one of the server's codes.
+		void write_connection_lines()
+		{
+			const connection_status& status = transport_client_.status();
+			const std::string& host = transport_client_.endpoint().host();
+
+			if (status.state == connection_state::connected && logged_connection_state_ != connection_state::connected) {
+				write_log("Connected to the server at " + host + ".");
+			}
+
+			if (status.state != connection_state::connected && logged_connection_state_ == connection_state::connected) {
+				write_log("Disconnected from the server at " + host + describe_connection_failure(status) + ".");
+			}
+
+			const std::optional<std::chrono::milliseconds> until_reconnection =
+				transport_client_.time_until_reconnection();
+
+			if (until_reconnection.has_value()) {
+				if (!logged_reconnection_attempt_.has_value()
+					|| *logged_reconnection_attempt_ != status.consecutive_failed_attempts) {
+					write_log(
+						"Scheduled a reconnection to the server at " + host + " in "
+						+ std::to_string(status.reconnection_delay.count()) + " ms (consecutive failed attempts: "
+						+ std::to_string(status.consecutive_failed_attempts) + ")"
+						+ describe_connection_failure(status) + "."
+					);
+				}
+
+				logged_reconnection_attempt_ = status.consecutive_failed_attempts;
+			} else {
+				logged_reconnection_attempt_.reset();
+			}
+
+			if (status.required_producer_action != producer_action::none
+				&& status.required_producer_action != logged_producer_action_) {
+				write_log(
+					"Stopped reconnecting to the server at " + host + describe_connection_failure(status)
+					+ ". Waiting for the producer: "
+					+ std::string{describe_producer_action(status.required_producer_action)} + "."
+				);
+			}
+
+			logged_connection_state_ = status.state;
+			logged_producer_action_ = status.required_producer_action;
+			server_code_for_connection_line_.clear();
+		}
+
+		// `: <classification>`, then ` (server code <code>)` when the server sent one this
+		// pass, or `: the extension is shutting down`. Empty when there is nothing to say.
+		std::string describe_connection_failure(const connection_status& status) const
+		{
+			if (transport_client_.has_shut_down()) {
+				return ": the extension is shutting down";
+			}
+
+			std::string description;
+
+			if (status.last_rejection.has_value()) {
+				description.append(": ");
+				description.append(describe_handshake_rejection(*status.last_rejection));
+			}
+
+			if (is_loggable_server_code(server_code_for_connection_line_)) {
+				description.append(" (server code ");
+				description.append(server_code_for_connection_line_);
+				description.append(")");
+			}
+
+			return description;
+		}
+
+		// The server's codes are short snake_case words (`expired_token`,
+		// `duplicate_client_type`). Anything else is not written, so the line cannot
+		// carry whatever a misbehaving server put in the field.
+		static bool is_loggable_server_code(std::string_view code)
+		{
+			constexpr std::size_t longest_loggable_code = 64;
+
+			if (code.empty() || code.size() > longest_loggable_code) {
+				return false;
+			}
+
+			for (const char character : code) {
+				const bool lower_case_letter = character >= 'a' && character <= 'z';
+				const bool digit = character >= '0' && character <= '9';
+
+				if (!lower_case_letter && !digit && character != '_') {
+					return false;
+				}
+			}
+
+			return true;
+		}
+
 		void write_log(std::string_view line)
 		{
 			if (write_log_line_) {
@@ -740,6 +934,11 @@ namespace sesh_ai::transport {
 		network_worker_clock_reader read_clock_;
 		network_worker_inbox_wait wait_for_inbox_;
 
+		// Requirement 17.16. The `login_hint` for the next sign-in. Personal data, never
+		// logged and never in a view.
+		std::optional<std::string> remembered_email_;
+		remembered_email_change_publisher publish_remembered_email_change_;
+
 		std::optional<time_point> sign_in_deadline_;
 
 		// What put the Token Manager in `failed`, for the view's reason.
@@ -748,6 +947,18 @@ namespace sesh_ai::transport {
 		std::optional<ui::SignInView> last_published_view_;
 
 		bool disconnect_already_passed_on_ = false;
+
+		// What `write_connection_lines` last saw, so it writes each change once.
+		connection_state logged_connection_state_ = connection_state::disconnected;
+		producer_action logged_producer_action_ = producer_action::none;
+
+		// The failed-attempt count of the reconnection last written as scheduled, while
+		// one is still scheduled.
+		std::optional<std::size_t> logged_reconnection_attempt_;
+
+		// The server's error code from this pass's `error:authentication` or handshake
+		// rejection, for the connection lines. Cleared at the end of each pass.
+		std::string server_code_for_connection_line_;
 		bool has_shut_down_ = false;
 		std::size_t handled_item_count_ = 0;
 	};

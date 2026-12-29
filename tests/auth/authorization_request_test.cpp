@@ -102,6 +102,40 @@ TEST_CASE("the authorization URL carries exactly the seven closed parameters", "
 	REQUIRE(url.find("prompt") == std::string::npos);
 }
 
+TEST_CASE("a remembered email is added as one percent-encoded login_hint after the seven", "[auth][authorization][remembered_email]")
+{
+	// Requirement 17.16. The hint follows the seven closed parameters and adds nothing that
+	// narrows the sign-in methods (17.3).
+	const std::string url = build_authorization_url(
+		test_configuration(), "CHALLENGE", "NONCE", "first.last+sesh@example.co.uk");
+
+	const auto parameters = query_parameters(url);
+	const auto expected_names = authorization_url_parameter_names();
+
+	REQUIRE(parameters.size() == expected_names.size() + 1);
+
+	for (std::size_t index = 0; index < expected_names.size(); ++index)
+	{
+		REQUIRE(parameters[index].first == std::string{expected_names[index]});
+	}
+
+	REQUIRE(parameters.back().first == sesh_ai::auth::login_hint_parameter_name);
+	REQUIRE(parameters.back().second == "first.last%2Bsesh%40example.co.uk");
+	REQUIRE(percent_decode_component(parameters.back().second) == "first.last+sesh@example.co.uk");
+
+	REQUIRE(url.find("identity_provider") == std::string::npos);
+	REQUIRE(url.find("idp_identifier") == std::string::npos);
+	REQUIRE(url.find("prompt") == std::string::npos);
+}
+
+TEST_CASE("an empty login hint adds no login_hint parameter", "[auth][authorization][remembered_email]")
+{
+	const std::string url = build_authorization_url(test_configuration(), "CHALLENGE", "NONCE", "");
+
+	REQUIRE(url == build_authorization_url(test_configuration(), "CHALLENGE", "NONCE"));
+	REQUIRE(url.find("login_hint") == std::string::npos);
+}
+
 TEST_CASE("the authorization URL requests a code with an S256 challenge", "[auth][authorization]")
 {
 	const cognito_configuration configuration = test_configuration();

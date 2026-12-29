@@ -37,6 +37,7 @@ import { useTranslation } from 'react-i18next';
 
 import type { StreamIngestDisplay } from '../bridge/payloads';
 import { formatExpiryTimestamp, parseExpiryTimestamp, useExpiryClock } from './expiry';
+import './stream-ingest-details.css';
 
 export interface StreamIngestDetailsProps {
 	/** `state.streamIngest` — the current details, or `null` when nothing is being streamed. */
