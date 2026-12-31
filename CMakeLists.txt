@@ -1152,6 +1152,16 @@ set(SESH_AI_PANEL_KEY_EVENT_FORWARDING_MACOS_SOURCE
 if(SESH_AI_PLATFORM_MACOS)
 	list(APPEND SESH_AI_SOURCES "${SESH_AI_PANEL_KEY_EVENT_FORWARDING_MACOS_SOURCE}")
 endif()
+# The second, for the same reason. src/ui/application_exception_handling_macos.mm
+# registers NSApplicationCrashOnExceptions = NO after CefInitialize, which Chromium's
+# mac_init sets to YES for the whole process; src/ui/application_exception_handling.h
+# says why. It needs Foundation, which Cocoa brings in. The Catch2 suite compiles it too.
+set(SESH_AI_APPLICATION_EXCEPTION_HANDLING_MACOS_SOURCE
+	"${CMAKE_CURRENT_SOURCE_DIR}/src/ui/application_exception_handling_macos.mm"
+)
+if(SESH_AI_PLATFORM_MACOS)
+	list(APPEND SESH_AI_SOURCES "${SESH_AI_APPLICATION_EXCEPTION_HANDLING_MACOS_SOURCE}")
+endif()
 
 # ---------------------------------------------------------------------------
 # The panel's dialog resource, and SWELL

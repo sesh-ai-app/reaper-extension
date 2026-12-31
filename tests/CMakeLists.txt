@@ -26,12 +26,47 @@ file(GLOB_RECURSE SESH_AI_TEST_SOURCES CONFIGURE_DEPENDS
 
 add_executable(sesh_ai_tests ${SESH_AI_TEST_SOURCES})
 
-# The one library source the suite compiles. It is two sysctl calls with no dependency
+# The first of two library sources the suite compiles. It is two sysctl calls with no dependency
 # beyond the C library, and tests/ui/system_version_compatibility_test.cpp checks on
 # macOS that they reach kern.system_version_compat. Every other platform leaves it out
 # of the library too.
 if(SESH_AI_PLATFORM_MACOS)
 	target_sources(sesh_ai_tests PRIVATE "${SESH_AI_SYSTEM_VERSION_COMPATIBILITY_MACOS_SOURCE}")
+endif()
+# And one Objective-C++ library source, with its test, which the *.cpp glob above cannot
+# collect. The source registers NSApplicationCrashOnExceptions = NO in the standard user
+# defaults; tests/ui/application_exception_handling_test.mm checks that it reads back NO
+# after a YES was registered. Foundation is all either needs.
+if(SESH_AI_PLATFORM_MACOS)
+	target_sources(sesh_ai_tests PRIVATE
+		"${SESH_AI_APPLICATION_EXCEPTION_HANDLING_MACOS_SOURCE}"
+		"${CMAKE_CURRENT_SOURCE_DIR}/ui/application_exception_handling_test.mm"
+	)
+	target_link_libraries(sesh_ai_tests PRIVATE "-framework Foundation")
+endif()
+# And the behaviour behind that value (task 50.2). tests/ui/application_exception_run_loop_test.mm
+# runs a small NSApplication in a child process, raises an NSException from -sendEvent:,
+# and checks the child survives with the reset and ends on a signal without it. The
+# control case crashes by design, which is why it cannot run inside the suite's process.
+# The child is its own executable rather than the suite re-running itself, so Catch2's
+# signal handlers and main() are not in the process being crashed. It is built beside
+# the suite and never installed; the suite finds it through the path compiled in below.
+if(SESH_AI_PLATFORM_MACOS)
+	add_executable(sesh_ai_application_exception_child_process
+		"${CMAKE_CURRENT_SOURCE_DIR}/ui/application_exception_child_process_macos.mm"
+		"${SESH_AI_APPLICATION_EXCEPTION_HANDLING_MACOS_SOURCE}"
+	)
+	target_include_directories(sesh_ai_application_exception_child_process PRIVATE ${SESH_AI_INCLUDE_DIRECTORIES})
+	target_link_libraries(sesh_ai_application_exception_child_process PRIVATE
+		"-framework AppKit"
+		sesh_ai_compiler_warnings
+		sesh_ai_platform_floor
+	)
+	target_sources(sesh_ai_tests PRIVATE "${CMAKE_CURRENT_SOURCE_DIR}/ui/application_exception_run_loop_test.mm")
+	target_compile_definitions(sesh_ai_tests PRIVATE
+		"SESH_AI_APPLICATION_EXCEPTION_CHILD_PROCESS_PATH=\"$<TARGET_FILE:sesh_ai_application_exception_child_process>\""
+	)
+	add_dependencies(sesh_ai_tests sesh_ai_application_exception_child_process)
 endif()
 
 target_include_directories(sesh_ai_tests PRIVATE ${SESH_AI_INCLUDE_DIRECTORIES})

@@ -76,6 +76,7 @@
 #if defined(__APPLE__)
 #include <include/wrapper/cef_library_loader.h>
 
+#include <ui/application_exception_handling.h>
 #include <ui/system_version_compatibility.h>
 #endif
 
@@ -1222,6 +1223,13 @@ namespace sesh_ai::ui {
 			initialized = CefInitialize(main_args, settings, application, nullptr);
 
 			version_compatibility.restore();
+
+			// Chromium's `InitializeMac()` registers `NSApplicationCrashOnExceptions = YES`
+			// for the whole process during `CefInitialize`, which made an AppKit exception in
+			// REAPER's own Help menu fatal. Put back AppKit's default, whatever
+			// `CefInitialize` returned, because REAPER keeps running either way;
+			// `ui/application_exception_handling.h` has the detail.
+			register_non_fatal_application_exceptions();
 
 			const std::string& compatibility_notice = version_compatibility.notice();
 

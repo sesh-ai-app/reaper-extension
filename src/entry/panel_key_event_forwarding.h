@@ -1,8 +1,8 @@
 // Hands the key event REAPER is processing to the window of the view it is aimed at
 // (macOS only; `entry/panel_keyboard_routing.h` says why).
 //
-// Defined in `entry/panel_key_event_forwarding_macos.mm`, the one Objective-C++ unit the
-// extension compiles of its own. The declaration names no Cocoa type, so
+// Defined in `entry/panel_key_event_forwarding_macos.mm`, one of the extension's own
+// Objective-C++ units. The declaration names no Cocoa type, so
 // `entry/plugin_entry.cpp` can call it without importing AppKit.
 
 #ifndef SESH_AI_ENTRY_PANEL_KEY_EVENT_FORWARDING_H
