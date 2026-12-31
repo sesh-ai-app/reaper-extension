@@ -1,9 +1,10 @@
 /**
- * The payload types for the ten bridge messages, derived field for field from the
+ * The payload types for the twelve bridge messages, derived field for field from the
  * vendored schemas in `reaper-extension/schemas/`.
  *
- * Four are protocol payloads crossing verbatim (`messages/*.schema.json`); six are view
- * models the C++ side already decoded (`bridge-messages/*.schema.json`). A field is
+ * Four are protocol payloads crossing verbatim (`messages/*.schema.json`); seven are view
+ * models the C++ side already decoded, and one is a panel request the UI sends to the
+ * extension itself (both `bridge-messages/*.schema.json`). A field is
  * optional here only where the schema leaves it out of `required` — which, for the view
  * models, is exactly where the C++ member is a `std::optional` and absence therefore
  * means something. Every other field is written on every publish, so a type that made
@@ -308,6 +309,91 @@ export interface ConnectionStateView {
 	lastRejection?: HandshakeRejection;
 }
 
+/**
+ * The seven sign-in view states. Six are the Token Manager's own; `notConfigured` is the
+ * Extension Settings' finding and takes precedence over all of them (requirement 28.5).
+ */
+export type SignInState = 'signedOut'
+	| 'awaitingSignIn'
+	| 'exchangingCode'
+	| 'signedIn'
+	| 'refreshing'
+	| 'failed'
+	| 'notConfigured';
+
+/**
+ * What a setting problem is. `malformedSettingsFile` is about the file and names no
+ * setting.
+ */
+export type SettingProblemKind = 'missing' | 'invalid' | 'malformedSettingsFile';
+
+/** The six settings requirement 28.1 names. */
+export type ExtensionSettingName = 'SESH_AI_SERVER_HOST'
+	| 'SESH_AI_COGNITO_AUTHORIZATION_ENDPOINT'
+	| 'SESH_AI_COGNITO_TOKEN_ENDPOINT'
+	| 'SESH_AI_COGNITO_CLIENT_ID'
+	| 'SESH_AI_COGNITO_REDIRECT_URI'
+	| 'SESH_AI_COGNITO_SCOPES';
+
+/**
+ * One entry of `settingProblems`. The schema requires `setting` for `missing` and
+ * `invalid` and forbids it for `malformedSettingsFile`, and the union states that rather
+ * than leaving `setting` optional for all three. No free text and no setting value: the
+ * UI builds the sentence through react-i18next from these two fields.
+ */
+export type SettingProblem = {
+	kind: 'missing' | 'invalid';
+
+	/** The setting the problem is about. */
+	setting: ExtensionSettingName;
+} | {
+	kind: 'malformedSettingsFile';
+};
+
+/**
+ * `bridge-messages/sign-in-state.schema.json` — the Token Manager's state as a view model
+ * (requirements 30.1, 30.3, 30.6).
+ *
+ * The schema's conditionals are written into the type as a union, so the UI cannot read a
+ * failure reason outside `failed` or a non-empty problem list outside `notConfigured`:
+ *
+ *   - `failureReason` is present in `failed` and in no other state.
+ *   - `settingProblems` is non-empty in `notConfigured` and empty in every other state.
+ *     It is required even when empty, so absence never has to be told apart from empty.
+ *
+ * There is no field here for a token, a PKCE verifier, an authorization code or URL, or
+ * a token expiry, and there must never be (requirement 30.2). The schema refuses any
+ * property it does not declare.
+ */
+export type SignInStateView = {
+	state: 'signedOut' | 'awaitingSignIn' | 'exchangingCode' | 'signedIn' | 'refreshing';
+
+	settingProblems: [];
+} | {
+	state: 'failed';
+
+	/** Why the last sign-in or refresh failed, safe to display. 1 to 200 characters, English. */
+	failureReason: string;
+
+	settingProblems: [];
+} | {
+	state: 'notConfigured';
+
+	/** Every problem the Extension Settings reported at load. 1 to 7 entries. */
+	settingProblems: [SettingProblem, ...SettingProblem[]];
+};
+
+// ---------------------------------------------------------------------------
+// Panel requests
+// ---------------------------------------------------------------------------
+
+/**
+ * `bridge-messages/panel-sign-in.schema.json` — the producer pressed the sign-in button
+ * (requirement 30.1). The schema declares no properties and refuses any, so `{}` is the
+ * only payload it accepts. `Record<string, never>` is how TypeScript says the same.
+ */
+export type PanelSignInPayload = Record<string, never>;
+
 // ---------------------------------------------------------------------------
 // Name to payload
 // ---------------------------------------------------------------------------
@@ -321,6 +407,7 @@ export interface BridgeMessagePayloadToJavaScript {
 	'view:stream_ingest': StreamIngestDisplay;
 	'view:stream_error': StreamErrorView;
 	'view:connection_state': ConnectionStateView;
+	'view:sign_in_state': SignInStateView;
 }
 
 /** What the UI sends for each outbound bridge message name. */
@@ -328,6 +415,7 @@ export interface BridgeMessagePayloadFromJavaScript {
 	'state:prompt': ProducerPromptPayload;
 	'confirm:approve': ConfirmationDecisionPayload;
 	'confirm:reject': ConfirmationDecisionPayload;
+	'panel:sign_in': PanelSignInPayload;
 }
 
 /** Either direction, by name. */

@@ -29,6 +29,20 @@
 // text into a document, which is the one call into nlohmann/json on the bridge path.
 //
 // ---------------------------------------------------------------------------
+// The Network Worker (task 45.2)
+//
+// Constructed here over the graph, from the Extension Settings the plugin entry resolved
+// once at load: the CEF Token Endpoint and the Login Page Presenter under the Token
+// Manager, `SocketIoConnection` over a `NetworkWorkerSocketEventReceiver` posting into
+// the inbox, the Transport Client over the graph's snapshot request flag and connection
+// status slot, and the Envelope Codec over the vendored bundle. The wiring itself is
+// `entry/network_worker_composition.h`, which the suite drives over recorders; this file
+// supplies the production seams and the thread. The plugin entry starts the thread after
+// the registrations are taken and stops it at teardown step two. Nothing connects at
+// load. `ui/cef_token_endpoint.h` names no CEF type, so this file still includes no CEF
+// header.
+//
+// ---------------------------------------------------------------------------
 // The nine adapters
 //
 // Every REAPER-backed adapter in this tree takes `reaper_plugin_info_t*` and resolves
@@ -84,12 +98,16 @@
 
 #include <entry/composed_extension.h>
 
+#include <cstddef>
 #include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
 
+#include <auth/platform_secure_random.h>
+#include <auth/token_endpoint_exchange.h>
+#include <auth/token_exchange_completion_slot.h>
 #include <context/reaper_project_context_source.h>
 #include <daw/alias_store.h>
 #include <daw/object_resolver.h>
@@ -105,9 +123,19 @@
 #include <daw/tools/reaper_track_state_host.h>
 #include <daw/tools/reaper_track_structure_host.h>
 #include <daw/undo_manager.h>
+#include <entry/network_worker_composition.h>
+#include <entry/reaper_remembered_email_store.h>
+#include <entry/remembered_email_persistence.h>
 #include <entry/tool_payload_codecs.h>
+#include <transport/network_worker_inbox_items.h>
+#include <transport/network_worker_socket_event_receiver.h>
+#include <transport/network_worker_thread.h>
+#include <transport/outbound_envelope_sender.h>
+#include <transport/schema_validator.h>
+#include <transport/transport_client.h>
 #include <transport/transport_handler.h>
 #include <ui/bridge_parsing.h>
+#include <ui/cef_token_endpoint.h>
 
 #include <nlohmann/json.hpp>
 
@@ -158,20 +186,36 @@ namespace sesh_ai::entry {
 		// The graph, and everything under it
 		// ---------------------------------------------------------------------------
 
-		// Owns the nine REAPER-backed adapters, the three sources, and the graph over
-		// them.
+		// Owns the vendored schema bundle and the Network Worker inbox, the nine
+		// REAPER-backed adapters, the three sources, the graph over them, and the Network
+		// Worker's side (task 45.2).
 		//
-		// Member declaration order is construction order and is load-bearing twice: the
-		// adapters before the things that wrap them — the undo stack before the Undo
+		// Member declaration order is construction order and is load-bearing three times.
+		// The adapters before the things that wrap them — the undo stack before the Undo
 		// Manager, the alias storage before the Alias Store before the lookup that reads
 		// it, the render host before the Render Coordinator — and all of them before the
-		// graph, which holds every one by reference. Read bottom-up it is the destruction
-		// order, and the graph going first is what matters: nothing it references is torn
-		// down while it can still reach it.
+		// graph, which holds every one by reference. The schema bundle and the inbox
+		// before the graph too, because the graph's `MainThreadSignIn` holds the bridge
+		// validator and posts into the inbox, and the plugin entry's dispatcher posts
+		// into the inbox until teardown step three. And the network side after the graph,
+		// because it holds the graph's Sign-in slot, presence flag, snapshot request flag,
+		// and connection status slot.
+		//
+		// Read bottom-up it is the destruction order. The worker thread goes first, so it
+		// is joined before anything it reaches is destroyed (its destructor stops it if
+		// teardown step two did not); then the Transport Client and the Token Manager;
+		// then the socket connection, whose io thread posts into the inbox; then the
+		// graph; and the inbox and the bundle last.
 		class ReaperBackedExtension final : public ComposedExtension {
 		public:
 			ReaperBackedExtension(ComposedExtensionDependencies dependencies)
-				: fx_host_{dependencies.plugin_info, active_project},
+				: write_main_thread_log_line_{dependencies.write_main_thread_log_line},
+				write_network_thread_log_line_{dependencies.write_network_thread_log_line},
+				schema_bundle_{dependencies.schema_directory},
+				schema_bundle_load_{load_schema_bundle(schema_bundle_, dependencies.schema_directory)},
+				schema_document_validator_{schema_bundle_},
+				schema_text_validator_{schema_document_validator_},
+				fx_host_{dependencies.plugin_info, active_project},
 				item_host_{dependencies.plugin_info, active_project},
 				marker_region_host_{dependencies.plugin_info, active_project},
 				routing_host_{dependencies.plugin_info, active_project},
@@ -192,11 +236,30 @@ namespace sesh_ai::entry {
 				},
 				transport_actions_{dependencies.plugin_info},
 				graph_{
-					build_graph_dependencies(std::move(dependencies)),
+					build_graph_dependencies(dependencies),
 					transport::ToolRequestReader{},
 					transport::ToolResultWriter<Json>{}
+				},
+				token_exchange_completion_slot_{std::make_shared<auth::TokenExchangeCompletionSlot>()},
+				token_endpoint_{
+					token_exchange_completion_slot_,
+					[write_line = write_network_thread_log_line_](const auth::token_exchange_log_entry& entry) {
+						if (write_line) {
+							write_line(entry.reports_failure ? LogSeverity::warning : LogSeverity::information, entry.line);
+						}
+					}
+				},
+				socket_event_receiver_{inbox_},
+				remembered_email_slot_{dependencies.request_ui_state_publication},
+				remembered_email_store_{dependencies.plugin_info},
+				remembered_email_persistence_{
+					remembered_email_slot_,
+					remembered_email_store_,
+					write_main_thread_log_line_
 				}
 			{
+				write_schema_bundle_lines(dependencies.schema_directory);
+				compose_network_worker(dependencies);
 			}
 
 			ReaperMessageDispatcher& message_dispatcher() override
@@ -204,9 +267,14 @@ namespace sesh_ai::entry {
 				return graph_.message_dispatcher();
 			}
 
+			// The graph's publish step, then the remembered sign-in email's ExtState write,
+			// both on the main thread's tick (requirement 17.16).
 			std::function<void()> ui_state_publisher() override
 			{
-				return graph_.ui_state_publisher();
+				return [publish = graph_.ui_state_publisher(), this] {
+					publish();
+					remembered_email_persistence_.apply_pending_change();
+				};
 			}
 
 			ui::UiHost& ui_host() override { return graph_.ui_host(); }
@@ -226,6 +294,69 @@ namespace sesh_ai::entry {
 				return graph_.project_context_builder();
 			}
 
+			context::ProjectContextSnapshotRequestFlag& project_context_snapshot_request() override
+			{
+				return graph_.project_context_snapshot_request();
+			}
+
+			ui::MainThreadSignIn& main_thread_sign_in() override
+			{
+				return graph_.main_thread_sign_in();
+			}
+
+			std::function<void(transport::OutboundEnvelope)> outbound_envelope_sender() override
+			{
+				return transport::outbound_envelope_sender_posting_to<
+					transport::OutboundEnvelope,
+					transport::OutboundEnvelopeItem
+				>(inbox_);
+			}
+
+			bool start_network_worker() override
+			{
+				if (network_worker_thread_ == nullptr) {
+					return false;
+				}
+
+				const transport::network_worker_start_outcome outcome = network_worker_thread_->start();
+
+				if (outcome != transport::network_worker_start_outcome::started
+					&& outcome != transport::network_worker_start_outcome::already_started) {
+					// `thread_creation_failed` was logged by the thread itself.
+					return false;
+				}
+
+				// Informational, so through the network side's writer, which carries a
+				// severity and is safe from this thread too.
+				if (write_network_thread_log_line_) {
+					write_network_thread_log_line_(
+						LogSeverity::information,
+						"Started the Network Worker. It connects to the server after a sign-in completes."
+					);
+				}
+
+				return true;
+			}
+
+			bool stop_network_worker() override
+			{
+				if (network_worker_thread_ == nullptr) {
+					// Still closes the inbox, so a late post from the main thread reaches
+					// nothing. With no worker there is nothing else to stop.
+					inbox_.post(transport::ShutDownItem{});
+
+					return true;
+				}
+
+				network_worker_thread_->stop();
+
+				return network_worker_thread_->has_stopped() && !network_worker_thread_->is_running();
+			}
+
+			void note_cef_initialized() override { token_endpoint_.mark_cef_initialized(); }
+
+			void note_cef_shutting_down() override { token_endpoint_.mark_cef_shut_down(); }
+
 			const ToolRegistryCompositionReport& tool_registry_report() const override
 			{
 				return graph_.tool_registry_report();
@@ -237,12 +368,144 @@ namespace sesh_ai::entry {
 			}
 
 		private:
-			// Built in the initialiser list's last position, so every member it takes a
-			// reference to is already constructed. A member function rather than an
-			// inline brace-initialiser because the eleven host references read better
+			// Loaded once, before the graph. An empty directory is the plugin entry's "not
+			// found", which `write_schema_bundle_lines` reports instead of a load failure.
+			static transport::SchemaBundleLoadOutcome load_schema_bundle(
+				transport::BundledSchemaValidator& schema_bundle,
+				const std::string& schema_directory)
+			{
+				if (schema_directory.empty()) {
+					return transport::SchemaBundleLoadOutcome{};
+				}
+
+				return schema_bundle.load();
+			}
+
+			// One line when the bundle did not load, naming the first files that failed.
+			// Without it every envelope is refused and no sign-in state reaches the panel.
+			void write_schema_bundle_lines(const std::string& schema_directory)
+			{
+				if (schema_bundle_load_.loaded) {
+					return;
+				}
+
+				std::string line{"The protocol schemas did not load, so every envelope will be refused and "
+					"the panel will show no sign-in state."};
+
+				if (schema_directory.empty()) {
+					line.append(" No schema directory was found beside the extension binary.");
+				} else {
+					line.append(" Schema directory: '");
+					line.append(schema_directory);
+					line.append("'.");
+
+					constexpr std::size_t named_error_limit = 3;
+					std::size_t named_error_count = 0;
+
+					for (const std::string& error : schema_bundle_load_.errors) {
+						if (named_error_count == named_error_limit) {
+							line.append(" And ");
+							line.append(std::to_string(schema_bundle_load_.errors.size() - named_error_limit));
+							line.append(" more.");
+
+							break;
+						}
+
+						line.append(" ");
+						line.append(error);
+						++named_error_count;
+					}
+				}
+
+				write_main_thread_line(line);
+			}
+
+			// The Network Worker, over the graph's slots, when there is a server to connect
+			// to and a queue to answer into. Otherwise nothing is constructed, nothing is
+			// started, and the panel still shows the settings problems: the graph's
+			// `MainThreadSignIn` builds its first view from them.
+			void compose_network_worker(const ComposedExtensionDependencies& dependencies)
+			{
+				if (dependencies.inbound_queue == nullptr) {
+					write_main_thread_line(
+						"Did not construct the Network Worker: there is no inbound queue for it. Sesh AI will "
+						"not sign in or connect this launch."
+					);
+
+					return;
+				}
+
+				if (!dependencies.settings.server_endpoint.has_value()) {
+					// The setting problem naming the host was already logged with the
+					// rest, so this line says only what follows from it.
+					write_main_thread_line(
+						"Did not construct the Network Worker: the server host setting is missing or "
+						"invalid, so there is nothing to connect to. Sesh AI will not sign in or connect "
+						"this launch."
+					);
+
+					return;
+				}
+
+				socket_connection_ = std::make_unique<transport::SocketIoConnection>(socket_event_receiver_);
+
+				transport::network_worker_log_writer write_worker_line =
+					[write_line = write_network_thread_log_line_](std::string_view line) {
+						if (write_line) {
+							write_line(LogSeverity::information, line);
+						}
+					};
+
+				network_worker_ = std::make_unique<NetworkWorkerComposition>(
+					NetworkWorkerCompositionDependencies{
+						inbox_,
+						*socket_connection_,
+						token_endpoint_,
+						random_source_,
+						*token_exchange_completion_slot_,
+						schema_document_validator_,
+						*dependencies.inbound_queue,
+						graph_.sign_in_slot(),
+						graph_.panel_browser_presence(),
+						graph_.project_context_snapshot_request(),
+						graph_.connection_state_presenter(),
+						dependencies.settings.cognito_configuration,
+						*dependencies.settings.server_endpoint,
+						dependencies.settings.problems,
+						write_worker_line,
+						transport::network_worker_clock_reader{},
+						transport::network_worker_inbox_wait{},
+
+						// Read once, here on the main thread at load, before the worker
+						// thread exists (requirement 17.16).
+						remembered_email_persistence_.load_once(),
+						[&slot = remembered_email_slot_](auth::RememberedEmailChange change) {
+							slot.write(std::move(change));
+						}
+					}
+				);
+
+				network_worker_thread_ = std::make_unique<transport::ProductionNetworkWorkerThread>(
+					network_worker_->loop(),
+					inbox_,
+					*token_exchange_completion_slot_,
+					std::move(write_worker_line)
+				);
+			}
+
+			void write_main_thread_line(std::string_view line) const
+			{
+				if (write_main_thread_log_line_) {
+					write_main_thread_log_line_(line);
+				}
+			}
+
+			// Built in the graph's position in the initialiser list, so every member it
+			// takes a reference to is already constructed. A member function rather than
+			// an inline brace-initialiser because the eleven host references read better
 			// named than positional.
 			ReaperExtensionObjectGraph::Dependencies build_graph_dependencies(
-				ComposedExtensionDependencies dependencies)
+				const ComposedExtensionDependencies& dependencies)
 			{
 				ToolHostReferences hosts{
 					fx_host_,
@@ -263,13 +526,51 @@ namespace sesh_ai::entry {
 					track_list_,
 					project_context_source_,
 					transport_actions_,
-					std::move(dependencies.request_ui_state_publication),
+					dependencies.request_ui_state_publication,
 					build_tool_call_codec<transport::InboundEnvelope, Json>(),
 					build_tool_payload_codecs<Json>(),
 					build_bridge_message_reader(),
-					&ui::serialise_verbatim_bridge_payload<Json>
+					&ui::serialise_verbatim_bridge_payload<Json>,
+
+					// The main thread's end of sign-in (task 44.1), posting into the
+					// Network Worker inbox. The bridge validator is the bundle's, which
+					// answers nothing when it did not load: every `panel:sign_in` is then
+					// discarded and no view is sent, each with a line.
+					main_thread_sign_in_dependencies_posting_to(
+						inbox_,
+						&schema_text_validator_,
+						write_main_thread_log_line_,
+						dependencies.settings.problems,
+						dependencies.write_main_thread_information_line
+					),
+					// Routine lines, so the information writer — or the warning writer when
+					// there is none, which is what `ComposedExtensionDependencies` says an
+					// empty information writer means.
+					dependencies.write_main_thread_information_line
+						? dependencies.write_main_thread_information_line
+						: write_main_thread_log_line_
 				};
 			}
+
+			// ---- the logs ----
+			ui::BridgeLogLineWriter write_main_thread_log_line_;
+			NetworkThreadLogWriter write_network_thread_log_line_;
+
+			// ---- the vendored schema bundle, and both views of it ----
+			//
+			// The codec reads documents and the bridge reads text, so the bundle is
+			// adapted twice. Before the graph, whose `MainThreadSignIn` holds the second.
+			transport::BundledSchemaValidator schema_bundle_;
+			transport::SchemaBundleLoadOutcome schema_bundle_load_;
+			transport::BundledPayloadSchemaValidator<Json> schema_document_validator_;
+			JsonTextPayloadSchemaValidator schema_text_validator_;
+
+			// ---- the Network Worker inbox ----
+			//
+			// Before the graph, which posts into it, and before the socket connection,
+			// whose io thread posts into it. Outlives the dispatcher's sender, which the
+			// plugin entry destroys at teardown step three.
+			transport::NetworkWorkerInbox inbox_;
 
 			// ---- the nine REAPER-backed adapters ----
 			daw::ReaperFxHost fx_host_;
@@ -304,8 +605,32 @@ namespace sesh_ai::entry {
 			daw::ReaperTrackListSource track_list_;
 			transport::ReaperTransportActionInvoker transport_actions_;
 
-			// Last, because it holds every one of the above by reference.
+			// Holds every one of the above by reference.
 			ReaperExtensionObjectGraph graph_;
+
+			// ---- the Network Worker's side ----
+			//
+			// Shared with every request client CEF holds, so it outlives the last one
+			// whatever order CEF releases them in (`ui/cef_token_endpoint.h`).
+			std::shared_ptr<auth::TokenExchangeCompletionSlot> token_exchange_completion_slot_;
+			ui::CefTokenEndpoint token_endpoint_;
+			auth::PlatformSecureRandomSource random_source_;
+			transport::NetworkWorkerSocketEventReceiver socket_event_receiver_;
+
+			// The remembered sign-in email (requirement 17.16). Before the worker, which
+			// writes into the slot, and destroyed after it. Only the persistence object
+			// holds the store, and it is called on the main thread only.
+			RememberedEmailSlot remembered_email_slot_;
+			ReaperRememberedEmailStore remembered_email_store_;
+			MainThreadRememberedEmailPersistence remembered_email_persistence_;
+
+			// Empty when no worker was composed. See `compose_network_worker`.
+			std::unique_ptr<transport::SocketIoConnection> socket_connection_;
+			std::unique_ptr<NetworkWorkerComposition> network_worker_;
+
+			// Last, so it is destroyed first: its destructor stops and joins the thread
+			// before anything the loop reaches is gone.
+			std::unique_ptr<transport::ProductionNetworkWorkerThread> network_worker_thread_;
 		};
 
 	}

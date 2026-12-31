@@ -41,6 +41,17 @@
 // (`entry/panel_browser_creator.h`), over the two references on `ComposedExtension` and
 // the asset directory found beside this binary (`entry/panel_asset_directory.h`).
 //
+// Task 45.2 filled in the network side. At load, in this order: the Extension Settings
+// are resolved once (`load_extension_settings_from_reaper`) and their problems logged;
+// the schema bundle is found beside this binary as `sesh_ai_schemas/`; the graph is
+// composed, and inside it the Token Manager, the Transport Client, the Envelope Codec,
+// and the Network Worker over them (`entry/network_worker_composition.h`); the
+// dispatcher is built with the sender that posts to the worker's inbox and the requested
+// work that publishes the snapshot the Transport Client asks for on connect; the panel
+// browser's sign-in hooks are bound to the graph's `MainThreadSignIn`; and, after the
+// registrations are taken, the worker's thread is started. It does not connect until a
+// sign-in completes. Teardown step two stops it.
+//
 // What is still not wired is reported rather than faked:
 //
 //   - **A creator that is not installed** leaves the panel docked and empty.
@@ -50,7 +61,8 @@
 //     (task 26.1) and, on macOS, the framework and the plain helper bundle as CEF's
 //     main bundle (task 26.2, `entry/cef_framework_location.h`). A missing piece drops
 //     the creator with a line naming the path, the same as missing assets. The cache
-//     path is task 27's and is still empty.
+//     path stays empty, which is the in-memory profile, and CEF's root cache directory
+//     is made per load by the browser host (`ui/cef_root_cache_directory.h`).
 //   - **Assets that are not beside the binary** — every development build — drop the
 //     creator, and the line names the path that was looked for.
 //
@@ -67,18 +79,24 @@
 // there is nothing to eat. The same hazard is why nothing below this line calls either.
 // See `daw/tools/reaper_track_state_host.cpp`, where it was first hit, and
 // `reaper_sdk.h`, which is the only route to the SDK in this tree.
+#include <context/project_context_snapshot_request.h>
 #include <entry/cef_framework_location.h>
 #include <entry/cef_subprocess_helper_location.h>
 #include <entry/composed_extension.h>
 #include <entry/dockable_panel.h>
 #include <entry/extension_binary_location.h>
 #include <entry/extension_log.h>
+#include <entry/extension_settings_loading.h>
+#include <entry/extension_settings_sources.h>
 #include <entry/main_thread_dispatcher.h>
 #include <entry/panel_asset_directory.h>
 #include <entry/panel_browser_creator.h>
+#include <entry/panel_key_event_forwarding.h>
+#include <entry/panel_keyboard_routing.h>
 #include <entry/panel_window.h>
 #include <entry/reaper_panel_window.h>
 #include <entry/reaper_timer_registrar.h>
+#include <entry/schema_bundle_directory.h>
 #include <entry/shutdown_sequence.h>
 #include <entry/timer_registration.h>
 #include <transport/envelope.h>
@@ -87,6 +105,7 @@
 
 #include <cstdio>
 #include <memory>
+#include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
@@ -197,6 +216,8 @@ namespace {
 			return "hookcommand";
 		case RegistrationKind::menu_item:
 			return "hookcustommenu";
+		case RegistrationKind::keyboard_accelerator:
+			return "accelerator";
 		case RegistrationKind::dockable_panel:
 			return nullptr;
 		}
@@ -213,6 +234,8 @@ namespace {
 			return "-hookcommand";
 		case RegistrationKind::menu_item:
 			return "-hookcustommenu";
+		case RegistrationKind::keyboard_accelerator:
+			return "-accelerator";
 		case RegistrationKind::dockable_panel:
 			return nullptr;
 		}
@@ -401,8 +424,10 @@ namespace {
 		// `PluginEntry::open_panel` could not tell apart from a build with no creator.
 		LoadedExtension(void* module_instance, reaper_plugin_info_t* plugin_info)
 			: plugin_info_{plugin_info},
+			extension_binary_path_{sesh_ai::entry::locate_extension_binary(module_instance)},
 			log_{&write_log_line_to_standard_error},
 			tick_log_{log_},
+			settings_{load_settings(plugin_info)},
 			queues_{std::make_unique<Queues>()},
 			panel_window_{sesh_ai::entry::make_reaper_panel_window_platform(module_instance)},
 			composed_{compose(plugin_info)},
@@ -411,7 +436,7 @@ namespace {
 			registrations_{registrar_},
 			timer_registrar_{plugin_info},
 			timer_registration_{timer_registrar_},
-			entry_{registrations_, build_startup_plan(module_instance), build_teardown_steps()},
+			entry_{registrations_, build_startup_plan(), build_teardown_steps()},
 			panel_{
 				panel_window_,
 				registrations_,
@@ -442,6 +467,15 @@ namespace {
 			}
 
 			write_tool_registry_lines();
+
+			// The Network Worker's thread, once everything REAPER holds is registered. Not
+			// before: a load that fails is unloaded without a teardown call, and a thread
+			// started for it would be stopped only by a destructor. It waits for a sign-in
+			// and does not connect (requirement 29.8). A worker that was not constructed or
+			// could not start has already written its line.
+			if (report.loaded && composed_ != nullptr) {
+				composed_->start_network_worker();
+			}
 
 			return report;
 		}
@@ -492,10 +526,55 @@ namespace {
 				log_
 			);
 
+			// Once, on the opening that initialized CEF. Every notice is a step that did
+			// not work, so it is a warning even when CEF initialized anyway.
+			if (panel_browser_state_ != nullptr && !panel_browser_state_->initialization_notice.empty()) {
+				log_.write(LogSeverity::warning, panel_browser_state_->initialization_notice);
+				panel_browser_state_->initialization_notice.clear();
+			}
+
 			return true;
 		}
 
 		int show_panel_command_id() const { return show_panel_command_id_; }
+
+		// What the "accelerator" hook answers for one keystroke. The decision is
+		// `entry/panel_keyboard_routing.h`'s; this asks SWELL or Win32 its two questions
+		// and, on macOS, forwards the event when the decision says to.
+		int translate_accelerator(const MSG* message) const
+		{
+			if (message == nullptr) {
+				return sesh_ai::entry::accelerator_result_not_our_window;
+			}
+
+			sesh_ai::entry::PanelKeystroke keystroke;
+			keystroke.panel_window = panel_window_.native_window();
+			keystroke.target_window = static_cast<void*>(message->hwnd);
+			keystroke.browser_accepts_keystrokes = entry_.panel_browser_created() && !entry_.was_shut_down();
+
+			sesh_ai::entry::PanelWindowRelations relations;
+			relations.is_visible = [](void* window) {
+				return IsWindowVisible(static_cast<HWND>(window)) != 0;
+			};
+			relations.is_descendant = [](void* ancestor, void* window) {
+				return IsChild(static_cast<HWND>(ancestor), static_cast<HWND>(window)) != 0;
+			};
+
+			constexpr sesh_ai::ui::HostPlatform platform = sesh_ai::ui::current_host_platform();
+
+			const sesh_ai::entry::PanelKeystrokeRoute route =
+				sesh_ai::entry::route_panel_keystroke(keystroke, platform, relations);
+
+			bool forwarded = false;
+
+#if defined(__APPLE__)
+			if (route == sesh_ai::entry::PanelKeystrokeRoute::forward_to_browser_and_eat) {
+				forwarded = sesh_ai::entry::forward_current_key_event_to_window_of(keystroke.target_window);
+			}
+#endif
+
+			return sesh_ai::entry::accelerator_result_for(route, platform, forwarded);
+		}
 
 	private:
 		// The graph, before the dispatcher that routes into it.
@@ -506,19 +585,67 @@ namespace {
 		// yet, so the callable finds it through this object the same way the tick does —
 		// and `request_ui_state_publication` is documented safe from any thread, which is
 		// the property that makes a lambda here correct rather than convenient.
+		//
+		// The Network Worker is built inside the graph over the settings resolved above,
+		// the inbound queue, and the schema bundle found beside this binary. Its lines go
+		// straight to standard error, because it writes them on its own thread and
+		// `ExtensionLog` is main-thread only (`transport/network_worker_thread.h`).
 		std::unique_ptr<sesh_ai::entry::ComposedExtension> compose(reaper_plugin_info_t* plugin_info)
 		{
-			return sesh_ai::entry::compose_extension(
-				sesh_ai::entry::ComposedExtensionDependencies{
-					plugin_info,
-					&queues_->outbound(),
-					[this] {
-						if (dispatcher_ != nullptr) {
-							dispatcher_->request_ui_state_publication();
-						}
-					}
+			// One line naming every setting problem and the file that was looked for, or
+			// nothing when Sesh AI is configured (requirement 28.5).
+			sesh_ai::entry::log_extension_settings_problems(settings_, log_);
+
+			sesh_ai::entry::ComposedExtensionDependencies dependencies;
+
+			dependencies.plugin_info = plugin_info;
+			dependencies.outbound_queue = &queues_->outbound();
+			dependencies.request_ui_state_publication = [this] {
+				if (dispatcher_ != nullptr) {
+					dispatcher_->request_ui_state_publication();
 				}
-			);
+			};
+			dependencies.inbound_queue = &queues_->inbound();
+			dependencies.settings = settings_.resolved;
+			dependencies.schema_directory = resolve_schema_directory();
+			dependencies.write_main_thread_log_line = [this](std::string_view line) {
+				log_.write(LogSeverity::warning, line);
+			};
+			dependencies.write_main_thread_information_line = [this](std::string_view line) {
+				log_.write(LogSeverity::information, line);
+			};
+			dependencies.write_network_thread_log_line = [](LogSeverity severity, std::string_view line) {
+				write_log_line_to_standard_error(severity, line);
+			};
+
+			return sesh_ai::entry::compose_extension(std::move(dependencies));
+		}
+
+		// The environment, then `<resource path>/Sesh AI/settings.json`, then the
+		// built-in defaults (task 38). `compose` writes the problems line.
+		static sesh_ai::entry::LoadedExtensionSettings load_settings(reaper_plugin_info_t* plugin_info)
+		{
+			return sesh_ai::entry::load_extension_settings_from_reaper(plugin_info);
+		}
+
+		// `sesh_ai_schemas/` beside this binary, or empty with one line saying where it
+		// was looked for. Written beside the settings line, so a producer reading the
+		// log for why nothing signs in finds both together.
+		std::string resolve_schema_directory()
+		{
+			const sesh_ai::entry::SchemaBundleDirectoryResolution resolution =
+				sesh_ai::entry::resolve_schema_bundle_directory(
+					extension_binary_path_,
+					&sesh_ai::entry::regular_file_exists
+				);
+
+			if (!resolution.found) {
+				log_.write(LogSeverity::warning, resolution.unavailable_reason);
+
+				return {};
+			}
+
+			return resolution.schema_directory;
 		}
 
 		std::unique_ptr<Dispatcher> build_dispatcher()
@@ -550,9 +677,14 @@ namespace {
 						log_
 					),
 
-				// The handoff to the network thread, which arrives with the Transport
-				// Client.
-				Dispatcher::OutboundEnvelopeSender{},
+				// The handoff to the network thread (task 44.2): each outbound envelope is
+				// posted to the Network Worker inbox, which encodes, validates, and emits
+				// it. The inbox is the graph's, constructed before this dispatcher and
+				// destroyed after it. Without a graph there is no inbox, and an empty
+				// sender leaves the outbound queue alone.
+				composed_ == nullptr
+					? Dispatcher::OutboundEnvelopeSender{}
+					: composed_->outbound_envelope_sender(),
 
 				// Publishing to CEF, inside the tick and nowhere else (requirement 2.3).
 				// A turn's forty stream deltas are one repaint because the presenters
@@ -561,8 +693,42 @@ namespace {
 				// reports that it has no browser rather than dropping the state.
 				composed_ == nullptr
 					? Dispatcher::UiStatePublisher{}
-					: composed_->ui_state_publisher()
+					: composed_->ui_state_publisher(),
+
+				sesh_ai::entry::TickBudget{},
+
+				// The snapshot the Transport Client asked for on connect, built here on
+				// the main thread because building it calls REAPER (requirement 22.3).
+				// The flag is exchanged, so any number of requests between two ticks is
+				// one snapshot, and a tick with none builds nothing (requirement 29.7).
+				composed_ == nullptr
+					? Dispatcher::RequestedWork{}
+					: Dispatcher::RequestedWork{[this] { publish_requested_project_context_snapshot(); }}
 			);
+		}
+
+		// The dispatcher's requested work. Reads the queue through the pair rather than
+		// holding a reference, because the dispatcher that calls this is destroyed with
+		// the queues at teardown step three.
+		void publish_requested_project_context_snapshot()
+		{
+			const std::optional<sesh_ai::context::SnapshotPublication> publication =
+				sesh_ai::context::publish_requested_project_context_snapshot(
+					composed_->project_context_snapshot_request(),
+					composed_->project_context_builder(),
+					queues_->outbound()
+				);
+
+			// The one reason a requested snapshot is not sent: REAPER's functions did not
+			// resolve or no project is open. The server then has no project context for
+			// this connection, which is worth one line per request.
+			if (publication.has_value() && !publication->project_readable) {
+				log_.write(
+					LogSeverity::warning,
+					"did not send the project context snapshot the connection asked for: the project "
+					"could not be read"
+				);
+			}
 		}
 
 		// What the Tool Executor's registry ended up holding, as one line at load.
@@ -623,7 +789,7 @@ namespace {
 			log_.write(LogSeverity::warning, line);
 		}
 
-		StartupPlan build_startup_plan(void* module_instance)
+		StartupPlan build_startup_plan()
 		{
 			StartupPlan plan;
 
@@ -657,6 +823,20 @@ namespace {
 			menu_item.description = "the Sesh AI entry in REAPER's customizable menus";
 			plan.registrations.push_back(std::move(menu_item));
 
+			// Last of the load-time registrations, so it is the first of them released.
+			// It reads the panel window, which outlives every registration: the window is
+			// destroyed in `on_exit`, after `release_all`. `isLocal` must be true, per
+			// `reaper_plugin.h`.
+			keyboard_accelerator_.translateAccel = &translate_accelerator_for_loaded_extension;
+			keyboard_accelerator_.isLocal = true;
+			keyboard_accelerator_.user = nullptr;
+
+			RegistrationRequest keyboard_accelerator;
+			keyboard_accelerator.kind = RegistrationKind::keyboard_accelerator;
+			keyboard_accelerator.payload = &keyboard_accelerator_;
+			keyboard_accelerator.description = "the hook that sends keys typed into the Sesh AI panel to it";
+			plan.registrations.push_back(std::move(keyboard_accelerator));
+
 			// The dockable panel is deliberately not here. It needs an `HWND`, which is
 			// created when the panel action fires rather than at load —
 			// `DockablePanel::open` takes it into the same set then, so it is the last
@@ -686,6 +866,15 @@ namespace {
 							&& panel_browser_state_ != nullptr
 							&& panel_browser_state_->pump_browser_message_loop) {
 							panel_browser_state_->pump_browser_message_loop();
+
+							// What the browser had to say: a load error, a cancelled
+							// navigation, a refused request. Rare, capped per launch by the
+							// hand-off, and never quoting a URL.
+							for (const std::string& line : panel_browser_state_->diagnostic_lines) {
+								log_.write(LogSeverity::information, line);
+							}
+
+							panel_browser_state_->diagnostic_lines.clear();
 						}
 
 						// Returned rather than logged by the dispatcher, because this is
@@ -701,7 +890,7 @@ namespace {
 				});
 			};
 
-			plan.create_panel_browser = build_panel_browser_creator(module_instance);
+			plan.create_panel_browser = build_panel_browser_creator();
 
 			return plan;
 		}
@@ -717,11 +906,10 @@ namespace {
 		// platform configuration gives it (`entry/cef_subprocess_helper_location.h`), and
 		// so are the framework and the main bundle on macOS and `libcef.dll` on Windows
 		// (`entry/cef_framework_location.h`). Three more file-existence checks at most.
-		// The cache path is task 27's and is left empty until then.
-		sesh_ai::entry::PanelBrowserCreator build_panel_browser_creator(void* module_instance)
+		// The cache path is left empty, which is the in-memory profile.
+		sesh_ai::entry::PanelBrowserCreator build_panel_browser_creator()
 		{
-			const std::string extension_binary_path =
-				sesh_ai::entry::locate_extension_binary(module_instance);
+			const std::string& extension_binary_path = extension_binary_path_;
 
 			const sesh_ai::ui::CefPlatformConfiguration platform_configuration =
 				sesh_ai::ui::cef_platform_configuration_for(sesh_ai::ui::current_host_platform());
@@ -748,7 +936,7 @@ namespace {
 
 			// Bound to the graph, which outlives every call: the creator is only reached
 			// through `open_panel`, which refuses once teardown has begun, and the graph
-			// is destroyed at teardown step three.
+			// is destroyed at teardown step four.
 			PanelBrowserCreatorFactory make_creator;
 
 			if (composed_ != nullptr) {
@@ -765,13 +953,51 @@ namespace {
 				application_assets,
 				subprocess_helper,
 				framework,
-				make_creator
+				make_creator,
+				build_panel_browser_sign_in_hooks()
 			);
 
 			panel_browser_state_ = installation.state;
 			browser_unavailable_reason_ = std::move(installation.unavailable_reason);
 
 			return std::move(installation.creator);
+		}
+
+		// What the panel's browser reports for sign-in (task 44.1), bound to the graph.
+		//
+		// The redirect URI is handed over only when Sesh AI is configured. With a setting
+		// problem nothing signs in, so there is no redirect to intercept, and the URI
+		// could be the setting that is invalid.
+		//
+		// Every callable reaches the graph through `composed_`, which outlives the
+		// browser: CEF is shut down through the graph's UI Host at teardown step four,
+		// before the graph is destroyed.
+		sesh_ai::entry::PanelBrowserSignInHooks build_panel_browser_sign_in_hooks()
+		{
+			sesh_ai::entry::PanelBrowserSignInHooks hooks;
+
+			if (composed_ == nullptr) {
+				return hooks;
+			}
+
+			if (settings_.resolved.configured()) {
+				hooks.sign_in_redirect_uri = settings_.resolved.cognito_configuration.redirect_uri;
+			}
+
+			hooks.observe_browser_presence = [this](bool browser_exists) {
+				composed_->main_thread_sign_in().observe_panel_browser_presence(browser_exists);
+			};
+			hooks.post_intercepted_redirect = [this](sesh_ai::auth::secret_string redirect_url) {
+				composed_->main_thread_sign_in().post_intercepted_redirect(std::move(redirect_url));
+			};
+			hooks.note_application_page_loaded = [this] {
+				composed_->main_thread_sign_in().note_application_page_loaded();
+			};
+			hooks.note_cef_initialized = [this] {
+				composed_->note_cef_initialized();
+			};
+
+			return hooks;
 		}
 
 		TeardownSteps build_teardown_steps()
@@ -784,25 +1010,41 @@ namespace {
 				return !timer_registration_.is_running();
 			};
 
-			// Two. The dispatcher goes with the queues: it holds a reference to them and
+			// Two. The Network Worker: complete any pending token exchange as a transport
+			// failure, close the Socket.IO connection, and join the thread
+			// (`transport/network_worker_thread.h`). It sits before the queues because the
+			// worker and the Socket.IO io thread push into them, and before CEF because a
+			// token exchange waits on a CEF callback. The join is the one wait the main
+			// thread makes on the worker, and the cancel before it keeps it short.
+			//
+			// With no graph there is no worker, and the step is left unset, which
+			// `PluginEntry` records as nothing to tear down. A graph built without a
+			// worker reports it stopped.
+			if (composed_ != nullptr) {
+				teardown.stop_network_worker = [this] {
+					return composed_ == nullptr || composed_->stop_network_worker();
+				};
+			}
+
+			// Three. The dispatcher goes with the queues: it holds a reference to them and
 			// exists only to drain them, so leaving it behind would leave a reference to
 			// something destroyed.
 			//
 			// The graph is *not* destroyed here, and its outbound-queue reference is
-			// therefore dead from this point until step three. That is deliberate and it
+			// therefore dead from this point until step four. That is deliberate and it
 			// is the only arrangement requirement 1.2's order allows: CEF shuts down at
-			// step three through the UI Host, which is a member of the graph, so the
+			// step four through the UI Host, which is a member of the graph, so the
 			// graph has to outlive this step. Nothing reads the reference in between —
-			// the timer was unregistered at step one, so the tick that routes and the
-			// publish that pushes are both already gone, and `UiHost::shut_down` touches
-			// the browser and nothing else.
+			// the timer was unregistered at step one and the worker joined at step two,
+			// so the tick that routes and the publish that pushes are both already gone,
+			// and `UiHost::shut_down` touches the browser and nothing else.
 			teardown.destroy_queues = [this] {
 				dispatcher_.reset();
 				queues_.reset();
 				return true;
 			};
 
-			// Three. The UI Host claims the step from the sequence itself, before it
+			// Four. The UI Host claims the step from the sequence itself, before it
 			// touches CEF, so an out-of-order teardown is refused while the browser is
 			// still alive rather than detected after REAPER has crashed.
 			//
@@ -812,15 +1054,20 @@ namespace {
 			teardown.shut_down_cef = [this](ShutdownSequence& sequence) {
 				if (composed_ == nullptr) {
 					// Nothing composed, so there is no UI Host and no browser. The step
-					// still has to be claimed, or the sequence refuses step four.
+					// still has to be claimed, or the sequence refuses step five.
 					return sequence.record(sesh_ai::entry::ShutdownStep::shut_down_cef);
 				}
+
+				// The CEF Token Endpoint first, so nothing posts a request to CEF once it
+				// starts going down. The worker was joined at step two, so no exchange can
+				// be in flight; this keeps the endpoint's flag true to CEF's state.
+				composed_->note_cef_shutting_down();
 
 				const sesh_ai::ui::ShutdownOutcome outcome =
 					composed_->ui_host().shut_down(sequence);
 
 				// After the UI Host's step, because this is what destroys the UI Host.
-				// Its queue reference has been dead since step two — see there.
+				// Its queue reference has been dead since step three — see there.
 				composed_.reset();
 
 				// Then the CEF-backed host the creator made, now that the deferred host
@@ -828,22 +1075,28 @@ namespace {
 				// CEF shut down inside `UiHost::shut_down`, while the panel window it is
 				// a child of still existed — the window outlives this step on purpose.
 				if (panel_browser_state_ != nullptr) {
-					// The pump first: it points at the host about to go.
+					// After CefShutdown, the host has removed this load's CEF data
+					// directory, or says why it could not. Read before the host goes.
+					if (panel_browser_state_->read_shutdown_notice) {
+						const std::string notice = panel_browser_state_->read_shutdown_notice();
+
+						if (!notice.empty()) {
+							log_.write(LogSeverity::warning, notice);
+						}
+					}
+
+					// The callables first: they point at the host about to go.
 					panel_browser_state_->pump_browser_message_loop = nullptr;
+					panel_browser_state_->read_shutdown_notice = nullptr;
 					panel_browser_state_->browser_host.reset();
 				}
 
 				return outcome.cef_shut_down || outcome.already_shut_down;
 			};
 
-			// Four is the Transport Client's, left unset — which `PluginEntry` records
-			// as a step with nothing to tear down rather than as a step that failed. The
-			// distinction matters: a socket that refused to close must stop the teardown
-			// and a socket that does not exist must not.
-
 			// Five ends with the panel window. `PluginEntry` calls this after
 			// `release_all`, whose first release is the dock — so by now the window has
-			// left REAPER's docker, and since step three there is no browser in it.
+			// left REAPER's docker, and since step four there is no browser in it.
 			// `destroy_window` checks both rather than trusting this ordering, and a
 			// refusal stops here with the window left to its destructor.
 			teardown.on_exit = [this] {
@@ -898,6 +1151,24 @@ namespace {
 			}
 		}
 
+		// REAPER's "accelerator" callback. It carries the record it was registered with,
+		// but the instance is found the same way as the other hooks, so all of them stop
+		// reaching it at the same moment.
+		static int translate_accelerator_for_loaded_extension(MSG* message, accelerator_register_t* /*record*/)
+		{
+			if (loaded_extension == nullptr) {
+				return sesh_ai::entry::accelerator_result_not_our_window;
+			}
+
+			// Called through a C function pointer for every keystroke in REAPER. A throw
+			// here would be a crash, so it becomes "not ours", and REAPER handles the key.
+			try {
+				return loaded_extension->translate_accelerator(message);
+			} catch (...) {
+				return sesh_ai::entry::accelerator_result_not_our_window;
+			}
+		}
+
 		// Flag 0 is REAPER initialising the default menu, which is when items may be
 		// added; flag 1 is each time it is shown, which is when dynamic state may be
 		// set. Populating the menu needs the platform menu API and belongs with the
@@ -918,10 +1189,18 @@ namespace {
 		gaccel_register_t show_panel_action_{};
 		int show_panel_command_id_ = 0;
 
+		// The same holds for the "accelerator" record: REAPER keeps its address while
+		// the registration stands.
+		accelerator_register_t keyboard_accelerator_{};
+
 		// Written by `build_panel_browser_creator` from inside `entry_`'s initialiser,
 		// so it has to be constructed before `entry_` is — up here with the rest of
 		// the plain data.
 		std::string browser_unavailable_reason_;
+
+		// Where this binary was loaded from, found once. The panel's assets, the CEF
+		// runtime, and the schema bundle are all looked for beside it.
+		std::string extension_binary_path_;
 
 		// Before everything below, so it is destroyed after all of it. The tick writes
 		// to it, `load` writes to it, and `shut_down` writes to it — the last of those
@@ -931,6 +1210,11 @@ namespace {
 		// `tick_log_` holds a reference to `log_`, hence the order of these two.
 		ExtensionLog log_;
 		TickReportLog tick_log_;
+
+		// The Extension Settings, resolved once at load (requirement 28.1) and never
+		// re-read in this launch. After the log, because resolving them writes the
+		// problems line; before the graph, which is built from them.
+		sesh_ai::entry::LoadedExtensionSettings settings_;
 
 		// Declaration order from here down is the teardown backstop. See the class
 		// comment: reading it bottom-up gives the order the members are destroyed in,

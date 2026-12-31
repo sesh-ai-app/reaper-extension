@@ -24,6 +24,7 @@ import type {
 } from '../state/conversation-reducer';
 import { MarkdownContent } from './markdown-content';
 import { ResponseCompletenessNotice } from './response-completeness-notice';
+import './conversation-history.css';
 
 interface ProducerMessageViewProps {
 	message: ProducerMessage;

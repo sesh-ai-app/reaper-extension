@@ -50,6 +50,7 @@ import type {
 	PendingConfirmationView,
 } from '../bridge/payloads';
 import type { BridgeSendOutcome } from '../bridge/send';
+import './confirmation-prompt.css';
 
 /** How often the countdown is re-read. One second, because it is displayed in seconds. */
 const countdownIntervalMilliseconds = 1_000;
@@ -209,7 +210,7 @@ function PendingConfirmationPrompt({
 			<div className="confirmation-prompt__actions">
 				<button
 					type="button"
-					className="confirmation-prompt__approve"
+					className="confirmation-prompt__approve button-primary"
 					disabled={answerSubmitted}
 					onClick={() => {
 						sendAnswer(approve);
@@ -220,7 +221,7 @@ function PendingConfirmationPrompt({
 
 				<button
 					type="button"
-					className="confirmation-prompt__reject"
+					className="confirmation-prompt__reject button-secondary"
 					disabled={answerSubmitted}
 					onClick={() => {
 						sendAnswer(reject);
@@ -349,7 +350,7 @@ export function ConfirmationResolutionNotice({ resolution }: ConfirmationResolut
 
 			<button
 				type="button"
-				className="confirmation-resolution-notice__dismiss"
+				className="confirmation-resolution-notice__dismiss button-secondary"
 				onClick={() => {
 					setDismissedRequestId(resolution.requestId);
 				}}

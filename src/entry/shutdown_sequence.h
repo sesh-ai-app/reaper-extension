@@ -16,22 +16,28 @@
 // ---------------------------------------------------------------------------
 // Why this order and not another
 //
-// Unregister the timer, destroy the queues, shut down CEF, close the Socket.IO
-// connection, exit. Out of order, REAPER crashes on quit, which producers report as
-// Sesh losing their session.
+// Unregister the timer, stop the Network Worker, destroy the queues and the
+// dispatcher, shut down CEF, exit. Out of order, REAPER crashes on quit, which
+// producers report as Sesh losing their session.
 //
 //   - **The timer first.** A tick is the one place the extension touches REAPER's C
 //     API and the one place it publishes to CEF. While it is registered, every later
 //     step is racing a tick that can reach the thing being torn down.
-//   - **The queues second.** An envelope still queued once the timer is gone has no
-//     destination; draining nothing is fine, but a queue destroyed while a handler
-//     still holds work is not.
-//   - **CEF third.** Both a tick and a queued envelope outlive it otherwise, and CEF's
-//     helper processes survive an abrupt exit, so its shutdown has to complete while
-//     the process is still around to wait for it.
-//   - **The socket fourth.** Closing it earlier turns the normal case into the
-//     reconnect path, and anything still being drained loses its reply.
-//   - **The process last**, which is the only step with nothing after it to protect.
+//   - **The Network Worker second.** Stopping it completes any pending token exchange
+//     as a transport failure, closes the Socket.IO connection, and joins the worker
+//     thread. The Socket.IO io thread and the worker both push into the inbound queue,
+//     so they have to be gone before the queues are; and a token exchange waits on a
+//     CEF callback, so the worker has to be joined before CEF shuts down. Before there
+//     was a transport this step sat fourth, as "close the Socket.IO connection", and
+//     with a transport that order is a use-after-free.
+//   - **The queues and the dispatcher third.** Once the timer and the worker are gone
+//     nothing pushes into the queues and nothing drains them, so destroying them
+//     leaves no one holding a reference.
+//   - **CEF fourth.** A tick, a queued envelope, and a token exchange would all
+//     outlive it otherwise, and CEF's helper processes survive an abrupt exit, so its
+//     shutdown has to complete while the process is still around to wait for it.
+//   - **The process last**, which is the only step with nothing after it to protect:
+//     the registrations are released and the panel window is destroyed.
 //
 // Each step is claimed from the sequence *before* the irreversible work it names, so a
 // violation is caught while the thing it would have broken is still intact. The UI Host
@@ -51,9 +57,9 @@ namespace sesh_ai::entry {
 
 	enum class ShutdownStep {
 		unregister_timer,
+		stop_network_worker,
 		destroy_queues,
 		shut_down_cef,
-		close_socket_io_connection,
 		exit_extension
 	};
 
@@ -62,12 +68,12 @@ namespace sesh_ai::entry {
 		switch (step) {
 		case ShutdownStep::unregister_timer:
 			return "unregister the timer";
+		case ShutdownStep::stop_network_worker:
+			return "stop the network worker";
 		case ShutdownStep::destroy_queues:
-			return "destroy the queues";
+			return "destroy the queues and the dispatcher";
 		case ShutdownStep::shut_down_cef:
 			return "shut down cef";
-		case ShutdownStep::close_socket_io_connection:
-			return "close the socket.io connection";
 		case ShutdownStep::exit_extension:
 			return "exit";
 		}
@@ -98,9 +104,9 @@ namespace sesh_ai::entry {
 		{
 			return {
 				ShutdownStep::unregister_timer,
+				ShutdownStep::stop_network_worker,
 				ShutdownStep::destroy_queues,
 				ShutdownStep::shut_down_cef,
-				ShutdownStep::close_socket_io_connection,
 				ShutdownStep::exit_extension
 			};
 		}

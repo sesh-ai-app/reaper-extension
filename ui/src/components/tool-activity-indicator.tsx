@@ -4,8 +4,8 @@
  * ---------------------------------------------------------------------------
  * What this can say, and why it is not per-tool
  *
- * The bridge carries no tool-level activity. Its ten names are in `src/ui/ui_host.h` and
- * the inbound seven are the ReaScript download and six view models; none of them describes
+ * The bridge carries no tool-level activity. Its twelve names are in `src/ui/ui_host.h` and
+ * the inbound eight are the ReaScript download and seven view models; none of them describes
  * a tool call starting or finishing, and the UI never sees the `request:tool` and
  * `response:tool` envelopes the extension exchanges with the server. So the phase here is
  * derived from the only activity this side can observe — a prompt was sent, a response is
@@ -19,6 +19,7 @@
 import { useTranslation } from 'react-i18next';
 
 import type { ConversationState } from '../state/conversation-reducer';
+import './tool-activity-indicator.css';
 
 /** `idle` is nothing in flight: no turn open, or the last one ended. Draw nothing for it. */
 export type ToolActivityPhase = 'idle'

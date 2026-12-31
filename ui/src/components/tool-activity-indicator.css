@@ -1,0 +1,23 @@
+/*
+ * What the assistant is doing, as a status readout in IBM Plex Mono. The dot is static:
+ * no animation runs while the producer is working in REAPER (guide section 7), and the
+ * sentence says what is happening on its own.
+ */
+
+.tool-activity-indicator {
+	display: flex;
+	align-items: center;
+	gap: 0.4375rem;
+	color: var(--sesh-text-muted);
+	font-family: var(--sesh-font-mono);
+	font-size: 0.8125rem;
+}
+
+.tool-activity-indicator::before {
+	content: "";
+	flex: none;
+	width: 0.4375rem;
+	height: 0.4375rem;
+	border-radius: 50%;
+	background: var(--sesh-green);
+}

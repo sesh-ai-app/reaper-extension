@@ -474,6 +474,10 @@ namespace sesh_ai::transport {
 		// Empty when the `decision` field was not one of the three.
 		std::optional<ConfirmationResolution> resolution;
 
+		// Which client answered, as the payload said and after an expiry's
+		// contradiction is dropped. Empty for an expiry, or when the field was absent.
+		std::optional<AnsweringClient> answering_client;
+
 		bool prompt_dismissed = false;
 		bool stopped_tracking = false;
 
@@ -483,6 +487,83 @@ namespace sesh_ai::transport {
 		// expired confirmation is the worse of the two readings.
 		bool answering_client_contradicted_expiry = false;
 	};
+
+	// ---------------------------------------------------------------------------
+	// Log lines
+	//
+	// Identifiers and enum spellings only. The prompt's own text — the action summary
+	// and details the agent wrote — stays out of the log.
+	// ---------------------------------------------------------------------------
+
+	constexpr std::string_view describe(ConfirmationDecisionDisposition disposition)
+	{
+		switch (disposition) {
+			case ConfirmationDecisionDisposition::sent:
+				return "sent";
+			case ConfirmationDecisionDisposition::not_tracked:
+				return "not sent: no confirmation is pending under that requestId";
+			case ConfirmationDecisionDisposition::already_answered:
+				return "not sent: this client already answered it";
+		}
+
+		return "";
+	}
+
+	constexpr std::string_view describe(ConfirmationResolvedDisposition disposition)
+	{
+		switch (disposition) {
+			case ConfirmationResolvedDisposition::dismissed:
+				return "the prompt was dismissed";
+			case ConfirmationResolvedDisposition::confirmed_local_answer:
+				return "it agrees with this client's answer";
+			case ConfirmationResolvedDisposition::contradicted_local_answer:
+				return "it contradicts this client's answer";
+			case ConfirmationResolvedDisposition::not_tracked:
+				return "no confirmation is pending under that requestId";
+		}
+
+		return "";
+	}
+
+	// The line for the producer's answer, sent or not.
+	inline std::string describe_confirmation_decision_for_log(const ConfirmationDecisionOutcome& outcome)
+	{
+		std::string line{"Confirmation decision "};
+
+		line.append(outcome.verdict == ProducerVerdict::approved ? "approve" : "reject");
+		line.append(" for requestId=");
+		line.append(outcome.request_id.empty() ? std::string{"(none)"} : outcome.request_id);
+		line.append(": ");
+		line.append(describe(outcome.disposition));
+		line.push_back('.');
+
+		return line;
+	}
+
+	// The line for a `confirm:resolved`.
+	inline std::string describe_confirmation_resolved_for_log(const ConfirmationResolvedOutcome& outcome)
+	{
+		std::string line{"Confirmation resolved: requestId="};
+
+		line.append(outcome.request_id.empty() ? std::string{"(none)"} : outcome.request_id);
+		line.append(" decision=");
+		line.append(
+			outcome.resolution.has_value()
+				? to_schema_string(*outcome.resolution)
+				: std::string_view{"(unrecognised)"}
+		);
+		line.append(" answeredBy=");
+		line.append(
+			outcome.answering_client.has_value()
+				? to_schema_string(*outcome.answering_client)
+				: std::string_view{"(none)"}
+		);
+		line.append("; ");
+		line.append(describe(outcome.disposition));
+		line.push_back('.');
+
+		return line;
+	}
 
 	// Presents confirmations, sends the producer's answer, and dismisses prompts.
 	//
@@ -729,6 +810,8 @@ namespace sesh_ai::transport {
 				outcome.answering_client_contradicted_expiry = true;
 				answering_client.reset();
 			}
+
+			outcome.answering_client = answering_client;
 
 			const std::optional<std::size_t> tracked_index = find_tracked_index(request_id);
 

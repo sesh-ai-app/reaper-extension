@@ -76,6 +76,7 @@
 #define SESH_AI_ENTRY_EXTENSION_COMPOSITION_H
 
 #include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <optional>
 #include <string>
@@ -84,6 +85,7 @@
 #include <vector>
 
 #include <context/project_context_builder.h>
+#include <context/project_context_snapshot_request.h>
 #include <daw/alias_store.h>
 #include <daw/object_resolver.h>
 #include <daw/render_coordinator.h>
@@ -102,6 +104,8 @@
 #include <ui/bridge_parsing.h>
 #include <ui/bridge_publishers.h>
 #include <ui/deferred_browser_host.h>
+#include <ui/login_page_presenter.h>
+#include <ui/main_thread_sign_in.h>
 #include <ui/ui_host.h>
 
 namespace sesh_ai::entry {
@@ -139,6 +143,47 @@ namespace sesh_ai::entry {
 		}
 	};
 
+	// How a dispatch ended, in the words a log line needs: `ok`, `refused (<reason>)`,
+	// `partial (<applied> of <total> applied, first failure <code>)`, or `unknown tool`.
+	// Codes and counts only — nothing from the payload the tool built.
+	template <typename JsonValue>
+	std::string describe_dispatch_outcome_for_log(const daw::dispatch_outcome<JsonValue>& outcome)
+	{
+		const daw::tool_result<JsonValue>* const result = std::get_if<daw::tool_result<JsonValue>>(&outcome);
+
+		if (result == nullptr) {
+			return "unknown tool";
+		}
+
+		if (const daw::tool_refusal* const refusal = std::get_if<daw::tool_refusal>(result)) {
+			return "refused (" + (refusal->reason.empty() ? std::string{"no reason"} : refusal->reason) + ")";
+		}
+
+		if (const daw::tool_partial_outcome<JsonValue>* const partial =
+				std::get_if<daw::tool_partial_outcome<JsonValue>>(result)) {
+			std::string description{"partial ("};
+
+			description.append(std::to_string(partial->applied_action_count()));
+			description.append(" of ");
+			description.append(std::to_string(partial->actions.size()));
+			description.append(" applied");
+
+			for (const daw::action_outcome& action : partial->actions) {
+				if (const daw::action_failed* const failed = std::get_if<daw::action_failed>(&action)) {
+					description.append(", first failure ");
+					description.append(failed->error.code());
+					break;
+				}
+			}
+
+			description.push_back(')');
+
+			return description;
+		}
+
+		return "ok";
+	}
+
 	// `MessageDispatcher`'s Tool Executor seam (requirement 5.1).
 	//
 	// Three things happen here and nothing else: the call is read out of the envelope,
@@ -153,11 +198,15 @@ namespace sesh_ai::entry {
 	class ExecutorToolCallRouter final
 		: public transport::ToolCallRouter<InboundEnvelopeType, JsonValue> {
 	public:
+		// `write_diagnostic_line` gets one line per call as it arrives, before anything
+		// runs — so a tool call that takes REAPER down still left its name in the log.
 		ExecutorToolCallRouter(
 			daw::tool_executor_of<JsonValue>& executor,
-			ToolCallPayloadCodec<InboundEnvelopeType, JsonValue> codec)
+			ToolCallPayloadCodec<InboundEnvelopeType, JsonValue> codec,
+			ui::BridgeLogLineWriter write_diagnostic_line = {})
 			: executor_{executor},
-			codec_{std::move(codec)}
+			codec_{std::move(codec)},
+			write_diagnostic_line_{std::move(write_diagnostic_line)}
 		{
 		}
 
@@ -172,12 +221,24 @@ namespace sesh_ai::entry {
 		{
 			transport::ToolCallResponse<JsonValue> response;
 
+			if (write_diagnostic_line_) {
+				std::string line{"Tool request received: "};
+
+				line.append(tool_name);
+				line.append(" requestId=");
+				line.append(inbound_envelope.request_id.empty() ? std::string{"(none)"} : inbound_envelope.request_id);
+				line.push_back('.');
+
+				write_diagnostic_line_(line);
+			}
+
 			// An incomplete codec is a composition fault rather than a protocol one, so
 			// it is reported as the tool being unavailable rather than by throwing into
 			// the tick. `build_unknown_tool_error`'s payload is the honest shape for it:
 			// no tool ran, and the response names which one.
 			if (!codec_.is_complete()) {
 				response.tool_is_known = false;
+				response.result_disposition = "unavailable (this build has no tool call codec)";
 				++unavailable_call_count_;
 
 				return response;
@@ -188,6 +249,7 @@ namespace sesh_ai::entry {
 
 			response.payload = codec_.write_dispatch_outcome(outcome);
 			response.tool_is_known = !daw::is_unknown_tool(outcome);
+			response.result_disposition = describe_dispatch_outcome_for_log(outcome);
 
 			// The executor's answer, read once and carried. See the file comment.
 			const std::optional<std::string_view> result_schema_path =
@@ -212,6 +274,7 @@ namespace sesh_ai::entry {
 	private:
 		daw::tool_executor_of<JsonValue>& executor_;
 		ToolCallPayloadCodec<InboundEnvelopeType, JsonValue> codec_;
+		ui::BridgeLogLineWriter write_diagnostic_line_;
 
 		std::size_t executed_call_count_ = 0;
 		std::size_t unavailable_call_count_ = 0;
@@ -235,8 +298,13 @@ namespace sesh_ai::entry {
 	public:
 		using OutboundQueue = transport::ConcurrentQueue<OutboundEnvelopeType>;
 
-		explicit QueuedToolResultSink(OutboundQueue& outbound_queue)
-			: outbound_queue_{outbound_queue}
+		// `write_diagnostic_line` gets one line per result queued. Queued is not sent:
+		// the network thread validates it next, and writes its own line if it refuses.
+		explicit QueuedToolResultSink(
+			OutboundQueue& outbound_queue,
+			ui::BridgeLogLineWriter write_diagnostic_line = {})
+			: outbound_queue_{outbound_queue},
+			write_diagnostic_line_{std::move(write_diagnostic_line)}
 		{
 		}
 
@@ -260,6 +328,19 @@ namespace sesh_ai::entry {
 			outbound_queue_.push(std::move(outbound_envelope));
 			++queued_result_count_;
 
+			if (write_diagnostic_line_) {
+				std::string line{"Tool result queued: "};
+
+				line.append(response.type());
+				line.append(" requestId=");
+				line.append(response.request_id().empty() ? std::string{"(none)"} : response.request_id());
+				line.append(" outcome=");
+				line.append(response.result_disposition().empty() ? std::string{"(not reported)"} : response.result_disposition());
+				line.push_back('.');
+
+				write_diagnostic_line_(line);
+			}
+
 			// True because the envelope is now the queue's. Validation happens on the
 			// network thread (requirement 22.2), so a payload that fails its own schema
 			// is refused there and reported there — this is the handoff, not the verdict.
@@ -270,6 +351,7 @@ namespace sesh_ai::entry {
 
 	private:
 		OutboundQueue& outbound_queue_;
+		ui::BridgeLogLineWriter write_diagnostic_line_;
 		std::size_t queued_result_count_ = 0;
 	};
 
@@ -287,9 +369,13 @@ namespace sesh_ai::entry {
 	class CoordinatorConfirmationRouter final
 		: public transport::ConfirmationRouter<InboundEnvelopeType> {
 	public:
+		// `write_diagnostic_line` gets one line per `confirm:resolved`: the decision
+		// and who answered.
 		explicit CoordinatorConfirmationRouter(
-			transport::ConfirmationCoordinator<OutboundEnvelopeType>& coordinator)
-			: coordinator_{coordinator}
+			transport::ConfirmationCoordinator<OutboundEnvelopeType>& coordinator,
+			ui::BridgeLogLineWriter write_diagnostic_line = {})
+			: coordinator_{coordinator},
+			write_diagnostic_line_{std::move(write_diagnostic_line)}
 		{
 		}
 
@@ -306,6 +392,10 @@ namespace sesh_ai::entry {
 		void handle_confirmation_resolved(const InboundEnvelopeType& inbound_envelope) override
 		{
 			last_resolved_outcome_ = coordinator_.handle_confirmation_resolved(inbound_envelope);
+
+			if (write_diagnostic_line_) {
+				write_diagnostic_line_(transport::describe_confirmation_resolved_for_log(*last_resolved_outcome_));
+			}
 		}
 
 		// The coordinator returns an outcome and the seam returns nothing, so the most
@@ -324,6 +414,7 @@ namespace sesh_ai::entry {
 
 	private:
 		transport::ConfirmationCoordinator<OutboundEnvelopeType>& coordinator_;
+		ui::BridgeLogLineWriter write_diagnostic_line_;
 
 		std::optional<transport::ConfirmationRequestOutcome> last_request_outcome_;
 		std::optional<transport::ConfirmationResolvedOutcome> last_resolved_outcome_;
@@ -410,11 +501,27 @@ namespace sesh_ai::entry {
 	// Nothing is published from here. The presenter accumulates and the tick publishes,
 	// which is requirement 2.3 — and it is also what makes a turn's forty deltas one
 	// repaint rather than forty.
+	//
+	// What *is* done here is asking for that publish. `MainThreadDispatcher` publishes
+	// only on a tick something requested one, and before this adapter asked, nothing
+	// did for a stream envelope: the presenter's response and error views changed and
+	// sat there until an unrelated connection or sign-in change happened to request a
+	// publish, so the panel showed a prompt with no answer and no error. The request is
+	// made only when the presenter's revision moved, so an ignored envelope asks for
+	// nothing.
+	//
+	// Two kinds of line are written, both on the main thread: an envelope the presenter
+	// ignored, which is otherwise invisible, and every `error:*` envelope by code.
 	template <typename InboundEnvelopeType>
 	class PresenterStreamRouter final : public transport::StreamRouter<InboundEnvelopeType> {
 	public:
-		explicit PresenterStreamRouter(ui::StreamPresenter& stream_presenter)
-			: stream_presenter_{stream_presenter}
+		explicit PresenterStreamRouter(
+			ui::StreamPresenter& stream_presenter,
+			ui::UiStatePublicationRequest request_ui_state_publication = {},
+			ui::BridgeLogLineWriter write_diagnostic_line = {})
+			: stream_presenter_{stream_presenter},
+			request_ui_state_publication_{std::move(request_ui_state_publication)},
+			write_diagnostic_line_{std::move(write_diagnostic_line)}
 		{
 		}
 
@@ -425,7 +532,31 @@ namespace sesh_ai::entry {
 
 		void present_stream_envelope(const InboundEnvelopeType& inbound_envelope) override
 		{
+			const std::uint64_t revision_before = stream_presenter_.state_revision();
+
 			last_outcome_ = stream_presenter_.handle(inbound_envelope);
+
+			if (stream_presenter_.state_revision() != revision_before && request_ui_state_publication_) {
+				request_ui_state_publication_();
+			}
+
+			if (!write_diagnostic_line_) {
+				return;
+			}
+
+			const std::optional<std::string> error_line =
+				ui::describe_error_envelope(*last_outcome_, stream_presenter_.last_stream_error());
+
+			if (error_line.has_value()) {
+				write_diagnostic_line_(*error_line);
+			}
+
+			const std::optional<std::string> ignored_line =
+				ui::describe_ignored_stream_envelope(*last_outcome_);
+
+			if (ignored_line.has_value()) {
+				write_diagnostic_line_(*ignored_line);
+			}
 		}
 
 		const std::optional<ui::StreamEnvelopeOutcome>& last_outcome() const
@@ -435,6 +566,8 @@ namespace sesh_ai::entry {
 
 	private:
 		ui::StreamPresenter& stream_presenter_;
+		ui::UiStatePublicationRequest request_ui_state_publication_;
+		ui::BridgeLogLineWriter write_diagnostic_line_;
 		std::optional<ui::StreamEnvelopeOutcome> last_outcome_;
 	};
 
@@ -878,13 +1011,22 @@ namespace sesh_ai::entry {
 			const std::string& serialized_json
 		)>;
 
+		// `panel_sign_in_receiver` is where `panel:sign_in` goes instead of the reader
+		// (task 44.1). Null refuses every `panel:` message.
+		//
+		// `write_diagnostic_line` gets one line per confirmation decision the producer
+		// made: the verdict, the `requestId`, and whether it was sent.
 		BridgeMessageDispatcherSink(
 			transport::ConfirmationCoordinator<OutboundEnvelopeType>& confirmation_coordinator,
 			OutboundQueue& outbound_queue,
-			MessageReader read_message)
+			MessageReader read_message,
+			ui::PanelSignInReceiver* panel_sign_in_receiver = nullptr,
+			ui::BridgeLogLineWriter write_diagnostic_line = {})
 			: confirmation_coordinator_{confirmation_coordinator},
 			outbound_queue_{outbound_queue},
-			read_message_{std::move(read_message)}
+			read_message_{std::move(read_message)},
+			panel_sign_in_receiver_{panel_sign_in_receiver},
+			write_diagnostic_line_{std::move(write_diagnostic_line)}
 		{
 		}
 
@@ -895,6 +1037,20 @@ namespace sesh_ai::entry {
 
 		bool accept_message_from_javascript(const ui::BridgeMessage& message) override
 		{
+			// A panel request asks the extension itself and is not a protocol payload, so
+			// it is routed before the reader, which would read it as a prompt and refuse
+			// it for lacking `promptText`. It never reaches the outbound queue.
+			if (ui::is_panel_request_bridge_message(message.message_name())) {
+				++panel_request_count_;
+
+				if (message.message_name() != ui::panel_sign_in_bridge_message_name
+					|| panel_sign_in_receiver_ == nullptr) {
+					return false;
+				}
+
+				return panel_sign_in_receiver_->accept_panel_sign_in(message.payload().serialized_json());
+			}
+
 			if (!read_message_) {
 				++unparseable_message_count_;
 				return false;
@@ -931,6 +1087,10 @@ namespace sesh_ai::entry {
 
 			last_decision_outcome_ = outcome;
 
+			if (write_diagnostic_line_) {
+				write_diagnostic_line_(transport::describe_confirmation_decision_for_log(outcome));
+			}
+
 			// The coordinator queued the decision envelope itself, so there is nothing
 			// to push here. False for a prompt it is not tracking, which is the refusal
 			// worth propagating: the producer tapped a button on a prompt that is no
@@ -945,6 +1105,9 @@ namespace sesh_ai::entry {
 		{
 			return unparseable_message_count_;
 		}
+
+		// `panel:` messages, routed past the reader whatever the receiver decided.
+		std::size_t panel_request_count() const noexcept { return panel_request_count_; }
 
 		const std::optional<transport::ConfirmationDecisionOutcome>& last_decision_outcome() const
 		{
@@ -1001,7 +1164,10 @@ namespace sesh_ai::entry {
 		transport::ConfirmationCoordinator<OutboundEnvelopeType>& confirmation_coordinator_;
 		OutboundQueue& outbound_queue_;
 		MessageReader read_message_;
+		ui::PanelSignInReceiver* panel_sign_in_receiver_;
+		ui::BridgeLogLineWriter write_diagnostic_line_;
 
+		std::size_t panel_request_count_ = 0;
 		std::size_t queued_message_count_ = 0;
 		std::size_t refused_message_count_ = 0;
 		std::size_t unparseable_message_count_ = 0;
@@ -1097,6 +1263,18 @@ namespace sesh_ai::entry {
 			typename Sink::MessageReader read_bridge_message;
 			typename UiHostScriptDownloadRouter<InboundEnvelopeType, JsonValue>::PayloadSerialiser
 				serialise_script_download_payload;
+
+			// The main thread's end of sign-in (task 44.1): the bridge validator, the two
+			// posts to the Network Worker inbox, the log, and the setting problems. Each
+			// member may be empty, and fails safe. Production fills them through
+			// `main_thread_sign_in_dependencies_posting_to` (task 45.2).
+			ui::MainThreadSignInDependencies sign_in;
+
+			// The main thread's routine log lines: a tool call arriving, its result
+			// queued, a confirmation answered or resolved, an `error:*` envelope, and a
+			// stream envelope the Stream Presenter ignored. Identifiers, codes, and
+			// dispositions only. Empty writes nothing.
+			ui::BridgeLogLineWriter write_diagnostic_line;
 		};
 
 		// `read_request` and `write_result` are fx, item, and track_state's overload
@@ -1112,12 +1290,23 @@ namespace sesh_ai::entry {
 			dispatcher_sink_{
 				confirmation_coordinator_,
 				dependencies.outbound_queue,
-				std::move(dependencies.read_bridge_message)
+				std::move(dependencies.read_bridge_message),
+				&main_thread_sign_in_,
+				dependencies.write_diagnostic_line
 			},
 			ui_host_{deferred_browser_host_, dispatcher_sink_},
+			sign_in_slot_{dependencies.request_ui_state_publication},
+			main_thread_sign_in_{
+				sign_in_slot_,
+				ui_host_,
+				panel_browser_presence_,
+				std::move(dependencies.sign_in),
+				dependencies.request_ui_state_publication
+			},
 			confirmation_presenter_{ui_host_},
 			confirmation_coordinator_{confirmation_presenter_, dependencies.outbound_queue},
-			connection_state_presenter_{std::move(dependencies.request_ui_state_publication)},
+			// Copied rather than moved: `streams_` below asks for a publish too.
+			connection_state_presenter_{dependencies.request_ui_state_publication},
 			ui_state_publisher_{ui_host_, connection_state_presenter_, stream_presenter_},
 			project_context_builder_{dependencies.project_context_source},
 			transport_handler_{dependencies.transport_actions, dependencies.outbound_queue},
@@ -1127,12 +1316,20 @@ namespace sesh_ai::entry {
 				dependencies.track_list,
 				dependencies.hosts.learned_aliases
 			},
-			tool_calls_{tool_executor_, std::move(dependencies.tool_call_codec)},
-			tool_results_{dependencies.outbound_queue},
-			confirmations_{confirmation_coordinator_},
+			tool_calls_{
+				tool_executor_,
+				std::move(dependencies.tool_call_codec),
+				dependencies.write_diagnostic_line
+			},
+			tool_results_{dependencies.outbound_queue, dependencies.write_diagnostic_line},
+			confirmations_{confirmation_coordinator_, dependencies.write_diagnostic_line},
 			project_context_{project_context_builder_, dependencies.outbound_queue},
 			transport_commands_{transport_handler_},
-			streams_{stream_presenter_},
+			streams_{
+				stream_presenter_,
+				dependencies.request_ui_state_publication,
+				dependencies.write_diagnostic_line
+			},
 			script_downloads_{
 				ui_host_,
 				std::move(dependencies.serialise_script_download_payload)
@@ -1175,10 +1372,29 @@ namespace sesh_ai::entry {
 		}
 
 		// `MainThreadDispatcher::UiStatePublisher`'s slot (requirement 2.3).
+		//
+		// The Sign-in slot is drained in the same step, after the connection status.
 		std::function<void()> ui_state_publisher()
 		{
-			return [this] { ui_state_publisher_.publish(); };
+			return [this] {
+				ui_state_publisher_.publish();
+				main_thread_sign_in_.publish();
+			};
 		}
+
+		// The Network Worker writes here, and the Login Page Presenter writes through it
+		// (`entry/network_worker_composition.h` hands it to both).
+		ui::SignInSlot& sign_in_slot() { return sign_in_slot_; }
+
+		// What the Login Page Presenter reads. Set through
+		// `main_thread_sign_in().observe_panel_browser_presence`, which the panel's
+		// browser host is given as its presence observer.
+		ui::PanelBrowserPresence& panel_browser_presence() { return panel_browser_presence_; }
+
+		// The main thread's end of sign-in: the `panel:sign_in` gate, the automatic
+		// sign-in, and where intercepted redirects and page loads are reported.
+		ui::MainThreadSignIn& main_thread_sign_in() { return main_thread_sign_in_; }
+		const ui::MainThreadSignIn& main_thread_sign_in() const { return main_thread_sign_in_; }
 
 		// What `make_panel_browser_creator` binds the CEF-backed host into, and what
 		// the UI Host publishes through until it does.
@@ -1197,6 +1413,14 @@ namespace sesh_ai::entry {
 		context::ProjectContextBuilder<JsonValue, OutboundEnvelopeType>& project_context_builder()
 		{
 			return project_context_builder_;
+		}
+
+		// What the Transport Client is given as its `ProjectContextSnapshotPublisher`
+		// (task 44.2). The Network Worker sets it on connect, and the tick's requested
+		// work exchanges it and publishes one snapshot (requirement 29.7).
+		context::ProjectContextSnapshotRequestFlag& project_context_snapshot_request()
+		{
+			return project_context_snapshot_request_;
 		}
 
 		ui::StreamPresenter& stream_presenter() { return stream_presenter_; }
@@ -1254,9 +1478,19 @@ namespace sesh_ai::entry {
 		// The alternative was a settable coordinator on the sink, which trades a
 		// documented one-line ordering constraint for a slot that is empty at runtime
 		// and has to be checked on every message.
+		//
+		// The sink also holds `main_thread_sign_in_`, declared below it, for the same
+		// reason and with the same guarantee: only a message from the browser reads
+		// through it.
 		Sink dispatcher_sink_;
 
 		ui::UiHost ui_host_;
+
+		// Sign-in on the main thread (task 44.1). After the UI Host, which the wiring
+		// navigates and publishes through.
+		ui::SignInSlot sign_in_slot_;
+		ui::PanelBrowserPresence panel_browser_presence_;
+		ui::MainThreadSignIn main_thread_sign_in_;
 
 		ui::StreamPresenter stream_presenter_;
 		ui::BridgeConfirmationPresenter confirmation_presenter_;
@@ -1266,6 +1500,10 @@ namespace sesh_ai::entry {
 
 		// ---- the DAW half ----
 		context::ProjectContextBuilder<JsonValue, OutboundEnvelopeType> project_context_builder_;
+
+		// Set on the Network Worker, taken by the tick. Holds no reference.
+		context::ProjectContextSnapshotRequestFlag project_context_snapshot_request_;
+
 		transport::TransportHandler<OutboundEnvelopeType> transport_handler_;
 
 		daw::tool_handler_registry<JsonValue> tool_handler_registry_;

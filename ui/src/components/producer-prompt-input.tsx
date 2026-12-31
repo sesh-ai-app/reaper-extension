@@ -31,6 +31,7 @@ import {
 	type BridgeSendDisposition,
 	type BridgeSendOutcome,
 } from '../bridge/send';
+import './producer-prompt-input.css';
 
 /**
  * How close to the limit the counter appears. A permanent count against a bound of 8192 is
@@ -122,7 +123,8 @@ export function ProducerPromptInput({ sendPrompt }: ProducerPromptInputProps) {
 
 	return (
 		<form className="producer-prompt-input" onSubmit={handleSubmit}>
-			<label className="producer-prompt-input__label" htmlFor={inputIdentifier}>
+			{/* Hidden on screen, where the placeholder says the same; still the box's accessible name. */}
+			<label className="producer-prompt-input__label visually-hidden" htmlFor={inputIdentifier}>
 				{t('producerPrompt.inputLabel')}
 			</label>
 
@@ -147,7 +149,7 @@ export function ProducerPromptInput({ sendPrompt }: ProducerPromptInputProps) {
 
 				<button
 					type="submit"
-					className="producer-prompt-input__send"
+					className="producer-prompt-input__send button-primary"
 					disabled={!canSend}
 				>
 					{t('producerPrompt.send')}

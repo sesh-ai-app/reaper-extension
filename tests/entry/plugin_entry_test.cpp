@@ -8,8 +8,8 @@
 // teardown, nothing outstanding after a load that failed halfway, and removal in the
 // reverse of the order things were taken.
 //
-// **Teardown order is the whole task.** Unregister the timer, destroy the queues, shut
-// down CEF, close the socket, exit. Out of order, REAPER crashes on quit, which
+// **Teardown order is the whole task.** Unregister the timer, stop the Network Worker,
+// destroy the queues and the dispatcher, shut down CEF, exit. Out of order, REAPER crashes on quit, which
 // producers report as Sesh losing their session. `ShutdownSequence` already refuses a
 // step that is not next — `tests/ui/ui_host_test.cpp` holds it to that, and the UI Host
 // to refusing its own step. What is new here is the *driving*: that all five happen,
@@ -113,6 +113,7 @@ namespace {
 	int action_hook_payload = 0;
 	int menu_item_payload = 0;
 	int panel_payload = 0;
+	int keyboard_accelerator_payload = 0;
 
 	std::vector<RegistrationRequest> three_registrations()
 	{
@@ -132,12 +133,12 @@ namespace {
 		bool timer_running = true;
 		bool queues_alive = true;
 		bool cef_up = true;
-		bool socket_open = true;
+		bool network_worker_running = true;
 
 		bool fail_timer_unregister = false;
+		bool fail_network_worker_stop = false;
 		bool fail_queue_destruction = false;
 		bool fail_cef_shutdown = false;
-		bool fail_socket_close = false;
 
 		// A CEF step that does the work but never claims the step from the sequence.
 		// Nothing then proves CEF is down, which is what the entry has to notice.
@@ -156,6 +157,20 @@ namespace {
 			}
 
 			components.timer_running = false;
+
+			return true;
+		};
+
+		// What `ProductionNetworkWorkerThread::stop` does as one call: cancel the
+		// pending token exchange, close the Socket.IO connection, join the thread.
+		teardown.stop_network_worker = [&components] {
+			components.call_log.emplace_back("stop_network_worker");
+
+			if (components.fail_network_worker_stop) {
+				return false;
+			}
+
+			components.network_worker_running = false;
 
 			return true;
 		};
@@ -187,18 +202,6 @@ namespace {
 			}
 
 			components.cef_up = false;
-
-			return true;
-		};
-
-		teardown.close_socket_io_connection = [&components] {
-			components.call_log.emplace_back("close_socket_io_connection");
-
-			if (components.fail_socket_close) {
-				return false;
-			}
-
-			components.socket_open = false;
 
 			return true;
 		};
@@ -529,16 +532,60 @@ TEST_CASE("the entry performs all five teardown steps in the required order", "[
 	// alone would be satisfied by five `record` calls that tore nothing down.
 	CHECK(components.call_log == std::vector<std::string>{
 		"unregister_timer",
+		"stop_network_worker",
 		"destroy_queues",
-		"shut_down_cef",
-		"close_socket_io_connection"
+		"shut_down_cef"
 	});
 
 	CHECK_FALSE(components.timer_running);
+	CHECK_FALSE(components.network_worker_running);
 	CHECK_FALSE(components.queues_alive);
 	CHECK_FALSE(components.cef_up);
-	CHECK_FALSE(components.socket_open);
 	CHECK(report.steps_with_nothing_to_tear_down.empty());
+}
+
+TEST_CASE("the network worker is joined before the queues go and before cef shuts down", "[entry][teardown]")
+{
+	// Requirement 1.2's added clause. A token exchange waits on a CEF callback (the CEF
+	// Token Endpoint, task 42.2), and the worker and the Socket.IO io thread push into
+	// the inbound queue. So the state each later step sees is asserted at the moment it
+	// runs, not reconstructed from the order afterwards.
+	recording_registrar registrar;
+	RegistrationSet registrations{registrar};
+	recording_components components;
+	TeardownSteps teardown = teardown_over(components);
+
+	std::optional<bool> worker_running_when_queues_were_destroyed;
+	std::optional<bool> worker_running_when_cef_shut_down;
+
+	teardown.destroy_queues = [&components, &worker_running_when_queues_were_destroyed] {
+		worker_running_when_queues_were_destroyed = components.network_worker_running;
+		return true;
+	};
+
+	teardown.shut_down_cef = [&components, &worker_running_when_cef_shut_down](ShutdownSequence& sequence) {
+		worker_running_when_cef_shut_down = components.network_worker_running;
+		return sequence.record(ShutdownStep::shut_down_cef);
+	};
+
+	PluginEntry entry{registrations, plan_with(three_registrations()), std::move(teardown)};
+
+	REQUIRE(entry.load().loaded);
+
+	ShutdownSequence sequence;
+	REQUIRE(entry.shut_down(sequence).completed);
+
+	REQUIRE(worker_running_when_queues_were_destroyed.has_value());
+	REQUIRE(worker_running_when_cef_shut_down.has_value());
+	CHECK_FALSE(*worker_running_when_queues_were_destroyed);
+	CHECK_FALSE(*worker_running_when_cef_shut_down);
+
+	// And the sequence itself refuses CEF while the worker step is still owed, so a
+	// caller that skipped the worker cannot shut CEF down first.
+	ShutdownSequence skipped_worker;
+	REQUIRE(skipped_worker.record(ShutdownStep::unregister_timer));
+	CHECK_FALSE(skipped_worker.record(ShutdownStep::shut_down_cef));
+	CHECK(skipped_worker.violations().front().expected_step == ShutdownStep::stop_network_worker);
 }
 
 TEST_CASE("the exit step is where the registrations go back", "[entry][teardown]")
@@ -579,6 +626,60 @@ TEST_CASE("the exit step is where the registrations go back", "[entry][teardown]
 	CHECK(registrar.call_log == expected_calls);
 }
 
+TEST_CASE("the keyboard accelerator goes back after the dock and before the panel window", "[entry][teardown]")
+{
+	// The plan `plugin_entry.cpp` builds: the accelerator is the last load-time
+	// registration, and the dock is taken later, when the panel opens. The hook reads the
+	// panel window, so it must be released before `on_exit` destroys that window, and the
+	// dock must leave first because it is the window's own registration.
+	recording_registrar registrar;
+	RegistrationSet registrations{registrar};
+	recording_components components;
+
+	std::vector<RegistrationRequest> load_time_registrations = three_registrations();
+	load_time_registrations.push_back(
+		RegistrationRequest{RegistrationKind::keyboard_accelerator, &keyboard_accelerator_payload, "the keyboard hook"}
+	);
+
+	TeardownSteps teardown = teardown_over(components);
+
+	std::size_t registrations_outstanding_when_the_window_goes = 99;
+	teardown.on_exit = [&registrar, &registrations_outstanding_when_the_window_goes] {
+		registrations_outstanding_when_the_window_goes = registrar.outstanding.size();
+		return true;
+	};
+
+	PluginEntry entry{registrations, plan_with(std::move(load_time_registrations)), std::move(teardown)};
+
+	REQUIRE(entry.load().loaded);
+
+	// What `DockablePanel::open` does when the panel action fires.
+	REQUIRE(registrations.add(RegistrationRequest{RegistrationKind::dockable_panel, &panel_payload, "the panel"}));
+
+	ShutdownSequence sequence;
+	const ShutdownReport report = entry.shut_down(sequence);
+
+	CHECK(report.completed);
+	CHECK(report.registrations_released == 5);
+	CHECK(registrations_outstanding_when_the_window_goes == 0);
+	CHECK(registrar.unmatched_unregister_count == 0);
+
+	const std::vector<std::string> expected_calls{
+		"register action",
+		"register action hook",
+		"register menu item",
+		"register keyboard accelerator",
+		"register dockable panel",
+		"unregister dockable panel",
+		"unregister keyboard accelerator",
+		"unregister menu item",
+		"unregister action hook",
+		"unregister action"
+	};
+
+	CHECK(registrar.call_log == expected_calls);
+}
+
 TEST_CASE("a step whose component fails stops the teardown", "[entry][teardown][errors]")
 {
 	// Not logged and continued. Every step after the failed one is ordered *against*
@@ -603,13 +704,13 @@ TEST_CASE("a step whose component fails stops the teardown", "[entry][teardown][
 		CHECK(report.failed_step == ShutdownStep::unregister_timer);
 		CHECK(report.failure_description.find("unregister the timer") != std::string::npos);
 
-		// Nothing after it ran: the queues are intact, CEF is up, the socket is open,
-		// and the registrations are still REAPER's — which is the correct answer when
-		// a tick may still be arriving.
+		// Nothing after it ran: the worker is still running, the queues are intact,
+		// CEF is up, and the registrations are still REAPER's — which is the correct
+		// answer when a tick may still be arriving.
 		CHECK(components.call_log == std::vector<std::string>{"unregister_timer"});
+		CHECK(components.network_worker_running);
 		CHECK(components.queues_alive);
 		CHECK(components.cef_up);
-		CHECK(components.socket_open);
 		CHECK(registrar.outstanding.size() == 3);
 		CHECK(report.steps_performed.empty());
 	}
@@ -630,7 +731,10 @@ TEST_CASE("a step whose component fails stops the teardown", "[entry][teardown][
 
 		CHECK_FALSE(report.completed);
 		CHECK(report.failed_step == ShutdownStep::destroy_queues);
-		CHECK(report.steps_performed == std::vector<ShutdownStep>{ShutdownStep::unregister_timer});
+		CHECK(report.steps_performed == std::vector<ShutdownStep>{
+			ShutdownStep::unregister_timer,
+			ShutdownStep::stop_network_worker
+		});
 
 		// CEF is still up, which is the point: a queue that could not be destroyed is
 		// a queue that may still hold work whose destination would otherwise be gone.
@@ -655,17 +759,16 @@ TEST_CASE("a step whose component fails stops the teardown", "[entry][teardown][
 		CHECK_FALSE(report.completed);
 		CHECK(report.failed_step == ShutdownStep::shut_down_cef);
 		CHECK(components.cef_up);
-		CHECK(components.socket_open);
 		CHECK(registrar.outstanding.size() == 3);
 		CHECK(report.failure_description.find("live browser") != std::string::npos);
 	}
 
-	SECTION("the socket refuses to close")
+	SECTION("the network worker refuses to stop")
 	{
 		recording_registrar registrar;
 		RegistrationSet registrations{registrar};
 		recording_components components;
-		components.fail_socket_close = true;
+		components.fail_network_worker_stop = true;
 
 		PluginEntry entry{registrations, plan_with(three_registrations()), teardown_over(components)};
 
@@ -675,21 +778,27 @@ TEST_CASE("a step whose component fails stops the teardown", "[entry][teardown][
 		const ShutdownReport report = entry.shut_down(sequence);
 
 		CHECK_FALSE(report.completed);
-		CHECK(report.failed_step == ShutdownStep::close_socket_io_connection);
+		CHECK(report.failed_step == ShutdownStep::stop_network_worker);
+		CHECK(report.steps_performed == std::vector<ShutdownStep>{ShutdownStep::unregister_timer});
 
+		// A worker that may still be running may still push into the queues and may
+		// still be waiting on a CEF callback, so neither the queues nor CEF are touched.
 		// The registrations are REAPER's until the exit step, which never ran. The
 		// destructor is the backstop for this case, not the mechanism.
+		CHECK(components.call_log == std::vector<std::string>{"unregister_timer", "stop_network_worker"});
+		CHECK(components.queues_alive);
+		CHECK(components.cef_up);
 		CHECK(registrar.outstanding.size() == 3);
 	}
 }
 
 TEST_CASE("a cef step that claims nothing is not a cef step", "[entry][teardown][errors]")
 {
-	// Step three is the UI Host's to claim, because the refusal has to happen inside
+	// Step four is the UI Host's to claim, because the refusal has to happen inside
 	// the component that would otherwise touch CEF. The cost of delegating it is that
 	// the entry has to check: a step that reported success without claiming anything
-	// leaves nothing proving CEF is down, and the socket would then close on top of a
-	// live browser.
+	// leaves nothing proving CEF is down, and the exit step would then destroy the
+	// panel window around a live browser.
 	recording_registrar registrar;
 	RegistrationSet registrations{registrar};
 	recording_components components;
@@ -709,15 +818,14 @@ TEST_CASE("a cef step that claims nothing is not a cef step", "[entry][teardown]
 
 	// The sequence is still waiting for the step, so nothing after it could run.
 	CHECK(sequence.is_next(ShutdownStep::shut_down_cef));
-	CHECK(components.socket_open);
 	CHECK(registrar.outstanding.size() == 3);
 }
 
 TEST_CASE("a step with nothing behind it advances, and says so", "[entry][teardown]")
 {
-	// During the build-out the Socket.IO connection does not exist. "There is no socket
-	// to close" has to advance the sequence — otherwise CEF never shuts down and the
-	// registrations never go back — while "the socket refused to close" must not.
+	// Until the Network Worker is constructed at load, there is no worker. "There is no
+	// worker to stop" has to advance the sequence — otherwise CEF never shuts down and
+	// the registrations never go back — while "the worker refused to stop" must not.
 	recording_registrar registrar;
 	RegistrationSet registrations{registrar};
 
@@ -738,9 +846,9 @@ TEST_CASE("a step with nothing behind it advances, and says so", "[entry][teardo
 	// own, so it is not among them — the registrations really did go back.
 	CHECK(report.steps_with_nothing_to_tear_down == std::vector<ShutdownStep>{
 		ShutdownStep::unregister_timer,
+		ShutdownStep::stop_network_worker,
 		ShutdownStep::destroy_queues,
-		ShutdownStep::shut_down_cef,
-		ShutdownStep::close_socket_io_connection
+		ShutdownStep::shut_down_cef
 	});
 
 	CHECK(report.registrations_released == 3);

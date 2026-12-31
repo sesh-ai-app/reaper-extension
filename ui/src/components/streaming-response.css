@@ -1,0 +1,15 @@
+/*
+ * The response being drawn. It shares its header and its left rule with a finished
+ * response (`conversation-history.css`), so it does not move when it is filed.
+ */
+
+.streaming-response {
+	display: flex;
+	flex-direction: column;
+	gap: 0.25rem;
+	min-width: 0;
+}
+
+.streaming-response__awaiting-text {
+	color: var(--sesh-text-muted);
+}

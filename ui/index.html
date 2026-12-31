@@ -3,7 +3,21 @@
 	<head>
 		<meta charset="UTF-8" />
 		<meta name="viewport" content="width=device-width, initial-scale=1.0" />
+		<meta name="color-scheme" content="dark" />
 		<title>Sesh AI</title>
+		<!--
+			Painted before the script loads, so the panel is never white first. The value is
+			`--sesh-bg` in src/styles/brand-tokens.css, which the script's styles bring in
+			later; src/build-output.test.ts checks the two agree. CEF's own background, for
+			the moment before this document paints, is the same value in the extension's
+			src/ui/cef_browser_host.cpp (`panel_background_color`).
+		-->
+		<style>
+			html,
+			body {
+				background: #151519;
+			}
+		</style>
 	</head>
 	<body>
 		<div id="root"></div>

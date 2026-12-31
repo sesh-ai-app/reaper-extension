@@ -1,6 +1,8 @@
 // The real `ConfirmationPresenter` and `ConnectionStatePresenter`, and the one object
 // that publishes UI state from the tick (requirements 2.3, 3.4, 13.1, 13.5, 16.1, 16.2,
-// 23.2, 23.7).
+// 23.2, 23.7). Also the Sign-in slot, the second latest-value channel from the Network
+// Worker to the tick (requirements 22.1, 30.5), which sits beside the connection status
+// slot because it is the same arrangement.
 //
 // `confirmation_coordinator.h` and `transport_client.h` each declare a narrow presenter
 // seam and name the UI Host as what implements it. Until now both existed only as
@@ -77,12 +79,15 @@
 #include <mutex>
 #include <optional>
 #include <string>
+#include <string_view>
 #include <utility>
 
+#include <auth/secret_string.h>
 #include <auth/sha256.h>
 #include <transport/confirmation_coordinator.h>
 #include <transport/transport_client.h>
 #include <ui/bridge_serialisation.h>
+#include <ui/sign_in_view.h>
 #include <ui/stream_presenter.h>
 #include <ui/ui_host.h>
 
@@ -186,8 +191,9 @@ namespace sesh_ai::ui {
 	// Holds the latest connection status for the tick to publish.
 	//
 	// Written from the network thread, read from the main thread, which is what the
-	// mutex is for — and it is the only lock in this header, because it is the only
-	// place in the UI half of the extension where two threads meet.
+	// mutex is for. It and the Sign-in slot below are the only locks in this header,
+	// because they are the only places in the UI half of the extension where the
+	// Network Worker and the main thread meet.
 	class DeferredConnectionStatePresenter final : public transport::ConnectionStatePresenter {
 	public:
 		explicit DeferredConnectionStatePresenter(
@@ -259,6 +265,187 @@ namespace sesh_ai::ui {
 		mutable std::mutex pending_status_mutex_;
 		std::optional<transport::connection_status> pending_status_;
 		std::size_t presented_count_ = 0;
+	};
+
+	// ---------------------------------------------------------------------------
+	// The Sign-in slot
+	// ---------------------------------------------------------------------------
+
+	// Where the panel's browser should go next. The Login Page Presenter writes one of
+	// these on the Network Worker, and the tick performs it through
+	// `UiHost::navigate_to_sign_in` or `UiHost::return_to_application`.
+	enum class SignInNavigationKind {
+		navigate_to_sign_in_page,
+		return_to_application,
+	};
+
+	// One pending navigation.
+	//
+	// The sign-in page URL is a `secret_string`. It is not a token, but it carries the
+	// PKCE code challenge and the state nonce, and the nonce is what
+	// `complete_sign_in` checks a redirect against. Holding it as a `secret_string`
+	// means the copy in the slot is zeroised when a later write replaces it or when the
+	// tick's taken value goes out of scope, and it cannot be streamed into a log line
+	// by accident. The tick reveals it once, to build the `RemoteNavigationUrl`.
+	struct PendingSignInNavigation {
+		SignInNavigationKind kind = SignInNavigationKind::return_to_application;
+
+		// The Cognito managed login page URL for `navigate_to_sign_in_page`. Empty for
+		// `return_to_application`.
+		auth::secret_string sign_in_page_url;
+
+		static PendingSignInNavigation navigate_to_sign_in_page(std::string_view url)
+		{
+			PendingSignInNavigation navigation;
+			navigation.kind = SignInNavigationKind::navigate_to_sign_in_page;
+			navigation.sign_in_page_url = auth::secret_string{url};
+
+			return navigation;
+		}
+
+		static PendingSignInNavigation return_to_application()
+		{
+			return PendingSignInNavigation{};
+		}
+	};
+
+	// Holds the latest sign-in view state and the latest pending navigation for the
+	// tick to take (requirements 22.1, 30.5).
+	//
+	// The same arrangement as `DeferredConnectionStatePresenter`, for the same reasons:
+	// the Network Worker writes, the main-thread tick takes, and only the latest value
+	// of each is kept. A sign-in state the worker replaced before the tick ran is
+	// skipped, which requirement 30.5 allows. A navigation replaced before the tick ran
+	// is skipped too, and that is what the Login Page Presenter relies on: a dismissal
+	// that follows a presentation leaves the panel on the application, and
+	// `dismiss_authorization_page` is idempotent because a second write only replaces
+	// the first.
+	//
+	// The view state and the navigation are independent. Writing one leaves the other
+	// as it was, and taking one leaves the other in the slot, because the tick acts on
+	// them separately: a navigation goes to the browser, and a view state becomes a
+	// `view:sign_in_state` bridge message.
+	//
+	// Every write asks the Main-Thread Dispatcher to publish, outside the lock, because
+	// the dispatcher runs the publish step only when asked.
+	class SignInSlot {
+	public:
+		explicit SignInSlot(UiStatePublicationRequest request_ui_state_publication = {})
+			: request_ui_state_publication_{std::move(request_ui_state_publication)}
+		{
+		}
+
+		SignInSlot(const SignInSlot&) = delete;
+		SignInSlot& operator=(const SignInSlot&) = delete;
+		SignInSlot(SignInSlot&&) = delete;
+		SignInSlot& operator=(SignInSlot&&) = delete;
+
+		// Network Worker.
+		void write_view(SignInView view)
+		{
+			{
+				const std::lock_guard<std::mutex> held{slot_mutex_};
+
+				pending_view_ = std::move(view);
+				++written_view_count_;
+			}
+
+			request_publication();
+		}
+
+		// Network Worker, from the Login Page Presenter.
+		void write_navigation(PendingSignInNavigation navigation)
+		{
+			{
+				const std::lock_guard<std::mutex> held{slot_mutex_};
+
+				// Assigning a `secret_string` zeroises the URL it replaces.
+				pending_navigation_ = std::move(navigation);
+				++written_navigation_count_;
+			}
+
+			request_publication();
+		}
+
+		void write_navigation_to_sign_in_page(std::string_view url)
+		{
+			write_navigation(PendingSignInNavigation::navigate_to_sign_in_page(url));
+		}
+
+		void write_return_to_application()
+		{
+			write_navigation(PendingSignInNavigation::return_to_application());
+		}
+
+		// Main thread. Empty when no view state was written since the last take.
+		std::optional<SignInView> take_pending_view()
+		{
+			const std::lock_guard<std::mutex> held{slot_mutex_};
+
+			std::optional<SignInView> taken = std::move(pending_view_);
+			pending_view_.reset();
+
+			return taken;
+		}
+
+		// Main thread. Empty when no navigation was written since the last take.
+		std::optional<PendingSignInNavigation> take_pending_navigation()
+		{
+			const std::lock_guard<std::mutex> held{slot_mutex_};
+
+			// Moving a `secret_string` clears the source, so the slot keeps no copy of
+			// the URL once it is taken.
+			std::optional<PendingSignInNavigation> taken = std::move(pending_navigation_);
+			pending_navigation_.reset();
+
+			return taken;
+		}
+
+		bool has_pending_view() const
+		{
+			const std::lock_guard<std::mutex> held{slot_mutex_};
+
+			return pending_view_.has_value();
+		}
+
+		bool has_pending_navigation() const
+		{
+			const std::lock_guard<std::mutex> held{slot_mutex_};
+
+			return pending_navigation_.has_value();
+		}
+
+		// How many of each were written, including the ones a later write replaced
+		// before the tick took them.
+		std::size_t written_view_count() const
+		{
+			const std::lock_guard<std::mutex> held{slot_mutex_};
+
+			return written_view_count_;
+		}
+
+		std::size_t written_navigation_count() const
+		{
+			const std::lock_guard<std::mutex> held{slot_mutex_};
+
+			return written_navigation_count_;
+		}
+
+	private:
+		void request_publication()
+		{
+			if (request_ui_state_publication_) {
+				request_ui_state_publication_();
+			}
+		}
+
+		UiStatePublicationRequest request_ui_state_publication_;
+
+		mutable std::mutex slot_mutex_;
+		std::optional<SignInView> pending_view_;
+		std::optional<PendingSignInNavigation> pending_navigation_;
+		std::size_t written_view_count_ = 0;
+		std::size_t written_navigation_count_ = 0;
 	};
 
 	// ---------------------------------------------------------------------------

@@ -1,7 +1,7 @@
 /**
  * The CEF bridge contract — the TypeScript half.
  *
- * The ten bridge message names, their direction, and the schema each payload answers to
+ * The twelve bridge message names, their direction, and the schema each payload answers to
  * are declared in `src/ui/ui_host.h` and documented in design.md under "The CEF bridge
  * contract". This module restates them for the toolchain that cannot read a C++ header,
  * and `contract.test.ts` parses that header and fails when the two disagree — which is
@@ -36,11 +36,20 @@ export const bridgeFieldNamingConvention = 'camelCase';
 export const viewBridgeMessageNamespace = 'view:';
 
 /**
+ * The namespace every panel request name carries (ADR 0022's 2026-12-26 amendment). A
+ * panel request is the panel asking the extension itself to do something, with nothing
+ * about it going to the server. Like `view:`, `panel:` is not one of the seven envelope
+ * namespaces, so a panel request pushed onto the outbound queue by mistake is refused by
+ * the envelope schema rather than sent (requirement 30.4).
+ */
+export const panelBridgeMessageNamespace = 'panel:';
+
+/**
  * The protocol version of the vendored schema bundle these types were derived from, as
  * carried by `schemas/MANIFEST.json`. Asserted against the manifest by the suite, so a
  * regenerated bundle that moved a field is visible here rather than at runtime.
  */
-export const vendoredSchemaProtocolVersion = '7793985456d6';
+export const vendoredSchemaProtocolVersion = 'c7fff5c18226';
 
 // ---------------------------------------------------------------------------
 // Protocol payloads, carried verbatim
@@ -95,6 +104,27 @@ export const streamErrorBridgeMessageName = 'view:stream_error';
 /** The Transport Client's `connection_status` (requirement 3.4). */
 export const connectionStateBridgeMessageName = 'view:connection_state';
 
+/**
+ * The Token Manager's state, as a view model (requirements 30.1, 30.3, 30.6). Kept apart
+ * from `view:connection_state` because a producer can be signed in and disconnected.
+ * Carries no token material of any kind (requirement 30.2).
+ */
+export const signInStateBridgeMessageName = 'view:sign_in_state';
+
+// ---------------------------------------------------------------------------
+// Panel requests
+// ---------------------------------------------------------------------------
+//
+// Described by `bridge-messages/*.schema.json` like a view model, but travelling from
+// JavaScript to C++, and never forwarded to the server.
+
+/**
+ * The producer pressed the sign-in button (requirements 30.1, 30.4). The payload is `{}`.
+ * Whether it starts a sign-in depends on the sign-in state, and that gate belongs to the
+ * main thread (requirement 30.7), not to this side.
+ */
+export const panelSignInBridgeMessageName = 'panel:sign_in';
+
 // ---------------------------------------------------------------------------
 // The sets, by direction
 // ---------------------------------------------------------------------------
@@ -108,6 +138,7 @@ export const bridgeMessagesToJavaScript = [
 	streamIngestBridgeMessageName,
 	streamErrorBridgeMessageName,
 	connectionStateBridgeMessageName,
+	signInStateBridgeMessageName,
 ] as const;
 
 /** JavaScript to C++. Arrives at `UiHost::receive_from_javascript` and goes on to the dispatcher. */
@@ -115,6 +146,7 @@ export const bridgeMessagesFromJavaScript = [
 	producerPromptBridgeMessageName,
 	confirmationApprovalBridgeMessageName,
 	confirmationRejectionBridgeMessageName,
+	panelSignInBridgeMessageName,
 ] as const;
 
 /** Both halves, in the order `all_bridge_message_names` declares them. */
@@ -129,6 +161,8 @@ export const allBridgeMessageNames = [
 	streamIngestBridgeMessageName,
 	streamErrorBridgeMessageName,
 	connectionStateBridgeMessageName,
+	signInStateBridgeMessageName,
+	panelSignInBridgeMessageName,
 ] as const;
 
 export type BridgeMessageToJavaScriptName = (typeof bridgeMessagesToJavaScript)[number];
@@ -146,6 +180,12 @@ export type BridgeMessageDirection = 'toJavaScript' | 'fromJavaScript';
 export function isViewModelBridgeMessage(messageName: string): boolean {
 	return messageName.length > viewBridgeMessageNamespace.length
 		&& messageName.startsWith(viewBridgeMessageNamespace);
+}
+
+/** True when the name carries the `panel:` namespace, which is exactly the panel request part. */
+export function isPanelRequestBridgeMessage(messageName: string): boolean {
+	return messageName.length > panelBridgeMessageNamespace.length
+		&& messageName.startsWith(panelBridgeMessageNamespace);
 }
 
 /**
@@ -200,6 +240,8 @@ const bridgeMessageSchemaPaths: Readonly<Record<BridgeMessageName, string>> = {
 	[streamIngestBridgeMessageName]: 'bridge-messages/stream-ingest.schema.json',
 	[streamErrorBridgeMessageName]: 'bridge-messages/stream-error.schema.json',
 	[connectionStateBridgeMessageName]: 'bridge-messages/connection-state.schema.json',
+	[signInStateBridgeMessageName]: 'bridge-messages/sign-in-state.schema.json',
+	[panelSignInBridgeMessageName]: 'bridge-messages/panel-sign-in.schema.json',
 };
 
 export function bridgeMessageSchemaPathFor(messageName: string): string {

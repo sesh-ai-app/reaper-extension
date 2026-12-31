@@ -40,6 +40,23 @@
 		"signInAgain": "Deine Anmeldung ist nicht mehr gültig. Melde dich erneut an, um die Verbindung wiederherzustellen.",
 		"failedAttempts": "Fehlgeschlagene Versuche seit der letzten Verbindung: {{attempts}}"
 	},
+	"signIn": {
+		"regionLabel": "Anmeldung",
+		"signedOut": "Du bist nicht angemeldet.",
+		"failed": "Die Anmeldung wurde nicht abgeschlossen.",
+		"failureReasonLabel": "Grund:",
+		"inProgress": "Anmeldung läuft.",
+		"signedIn": "Angemeldet.",
+		"signInButton": "Anmelden",
+		"sendRefused": "Das Panel konnte die Erweiterung nicht erreichen, daher wurde die Anmeldung nicht gestartet. Versuche es noch einmal.",
+		"notConfigured": {
+			"heading": "Sesh AI ist nicht konfiguriert",
+			"explanation": "Anmeldung und Verbindung bleiben aus, bis diese Einstellungen korrigiert sind. Lege sie als Umgebungsvariablen oder in der Sesh-AI-Einstellungsdatei fest und starte REAPER dann neu.",
+			"missing": "<settingName>{{setting}}</settingName> fehlt.",
+			"invalid": "<settingName>{{setting}}</settingName> ist ungültig.",
+			"malformedSettingsFile": "Die Einstellungsdatei ist fehlerhaft, daher wurde keiner ihrer Werte verwendet."
+		}
+	},
 	"streamError": {
 		"heading": "Etwas ist schiefgelaufen",
 		"dismiss": "Schließen",

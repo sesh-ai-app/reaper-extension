@@ -7,6 +7,7 @@ import {
 	ConversationHistory,
 	ProducerPromptInput,
 	ScriptDownloadList,
+	SignInPanel,
 	StreamErrorBanner,
 	StreamIngestDetails,
 	StreamingResponse,
@@ -14,6 +15,10 @@ import {
 	toolActivityPhaseFor,
 } from './components';
 import { useConversationState } from './state/use-conversation-state';
+// A copy of branding/sesh-ai-waveform.svg, unmodified. Small enough that Vite inlines it
+// into the script, so it loads with the bundle and from nowhere else.
+import waveformSymbolUrl from './assets/sesh-ai-waveform.svg';
+import './App.css';
 
 /**
  * Root component, and the one place the conversation state is held.
@@ -36,6 +41,8 @@ import { useConversationState } from './state/use-conversation-state';
  * from belongs outside, where it cannot scroll away mid-task:
  *
  *   - the connection status is in the header, because it qualifies everything below it;
+ *   - the sign-in panel sits beside it in the header, as its own element fed by its own
+ *     part of the state, because a producer can be signed in and disconnected;
  *   - the error banner is above the transcript, where it is read before the text it
  *     explains the absence of;
  *   - the ReaCast ingest details are a persistent panel rather than a transcript entry.
@@ -72,10 +79,17 @@ function App() {
 	return (
 		<main className="application">
 			<header className="application__header">
-				<h1>{t('application.name')}</h1>
-				<p>{t('application.tagline')}</p>
+				<div className="application__brand">
+					{/* Decorative: the wordmark beside it is the name. */}
+					<img className="application__symbol" src={waveformSymbolUrl} alt="" width={20} height={20} />
+					<h1 className="application__wordmark">{t('application.name')}</h1>
+					<p className="application__tagline">{t('application.tagline')}</p>
+				</div>
 
-				<ConnectionStatus connection={state.connection} />
+				<div className="application__status">
+					<ConnectionStatus connection={state.connection} />
+					<SignInPanel signIn={state.signIn} requestSignIn={conversation.requestSignIn} />
+				</div>
 			</header>
 
 			<StreamErrorBanner error={state.streamError} dismiss={conversation.dismissStreamError} />

@@ -463,6 +463,11 @@ endif()
 # helper name above: the Catch2 suite is handed it and asserts the two agree.
 set(SESH_AI_APPLICATION_ASSET_DIRECTORY_NAME "sesh_ai_ui")
 
+# The directory the vendored schema bundle is placed and installed as, beside the
+# extension binary (task 45.2). The other half is `schema_bundle_directory_name` in
+# src/entry/schema_bundle_directory.h, and the suite asserts the two agree.
+set(SESH_AI_SCHEMA_BUNDLE_DIRECTORY_NAME "sesh_ai_schemas")
+
 message(STATUS "Sesh AI extension: configuring for ${SESH_AI_PLATFORM_NAME}")
 message(STATUS "Sesh AI extension: output name ${SESH_AI_EXTENSION_OUTPUT_NAME}${SESH_AI_EXTENSION_SUFFIX}")
 
@@ -579,7 +584,10 @@ set(SESH_AI_RAPIDJSON_ARCHIVE_SHA256 "3c9995d06ec49fa0d47d31e2abaf6aadc08395c98a
 
 # The certificate patch (decision D7). At the pin the library's TLS setup verifies
 # nothing, so this patch sets verify_peer, checks the host name against the
-# certificate, and calls the extension's trust-root hook. It is written against
+# certificate, and calls the extension's trust-root hook. The same patch cancels a
+# namespace socket's CONNECT or close timer on CONNECT_ERROR and when the transport
+# closes, so the connect after a refused handshake does not wait 20 seconds for it
+# (DEPENDENCIES.md, "The connection timer"). It is written against
 # this exact commit: RE-CHECK IT WHENEVER THE PIN MOVES. A hunk that no longer
 # matches the fetched source exactly once fails the configure step, by design, so
 # a moved pin cannot quietly build an unverified client. Applied by
@@ -1043,9 +1051,9 @@ configure_file(
 # choice here and the right one twice over. A check over file *contents* whose
 # skip condition is a *timestamp* is only as strong as the timestamps, and the
 # thing being defended against is a file that was replaced. And a stamp needs the
-# 65 schema files in DEPENDS, which turns a deleted one into make reporting no
+# 67 schema files in DEPENDS, which turns a deleted one into make reporting no
 # rule to build it — an error that says nothing about the bundle. The cost is one
-# short-lived process and 59 hashes of small files per build, which does not
+# short-lived process and 67 hashes of small files per build, which does not
 # register beside a single C++ translation unit.
 add_custom_target(sesh_ai_verify_schema_bundle ALL
 	COMMAND "${CMAKE_COMMAND}"
@@ -1097,7 +1105,7 @@ file(GLOB_RECURSE SESH_AI_SOURCES CONFIGURE_DEPENDS
 	"${CMAKE_CURRENT_SOURCE_DIR}/src/*.cpp"
 )
 
-# The explicit exclusions the glob comment above anticipates. There are two.
+# The explicit exclusions the glob comment above anticipates. There are three.
 #
 # The CEF subprocess helper's entry point lives under src/ui/ beside the rest of the CEF
 # host, and it defines `main` (`wWinMain` on Windows). Compiled into the shared library
@@ -1109,7 +1117,7 @@ set(SESH_AI_CEF_SUBPROCESS_HELPER_SOURCE
 
 list(REMOVE_ITEM SESH_AI_SOURCES "${SESH_AI_CEF_SUBPROCESS_HELPER_SOURCE}")
 
-# The second is by platform. src/ui/cef_library_loading_windows.cpp loads libcef.dll by
+# The other two are by platform. src/ui/cef_library_loading_windows.cpp loads libcef.dll by
 # its full path and defines the delay-load notification hook (task 32.2). It is Win32
 # calls throughout, and only the Windows build delay-loads libcef.dll; see the CEF part
 # of the library target below.
@@ -1119,6 +1127,40 @@ set(SESH_AI_CEF_LIBRARY_LOADING_WINDOWS_SOURCE
 
 if(NOT SESH_AI_PLATFORM_WINDOWS)
 	list(REMOVE_ITEM SESH_AI_SOURCES "${SESH_AI_CEF_LIBRARY_LOADING_WINDOWS_SOURCE}")
+endif()
+
+# The macOS counterpart. src/ui/system_version_compatibility_macos.cpp reads and writes
+# the per-process sysctl kern.system_version_compat around CefInitialize, which exists
+# only on macOS; src/ui/system_version_compatibility.h says why.
+set(SESH_AI_SYSTEM_VERSION_COMPATIBILITY_MACOS_SOURCE
+	"${CMAKE_CURRENT_SOURCE_DIR}/src/ui/system_version_compatibility_macos.cpp"
+)
+
+if(NOT SESH_AI_PLATFORM_MACOS)
+	list(REMOVE_ITEM SESH_AI_SOURCES "${SESH_AI_SYSTEM_VERSION_COMPATIBILITY_MACOS_SOURCE}")
+endif()
+
+# And one addition the glob cannot make, because it collects .cpp only. The panel's
+# keyboard hook hands a key event to the browser view's NSWindow on macOS
+# (src/entry/panel_keyboard_routing.h says why), which is Objective-C++. OBJCXX is
+# enabled right after project(), and the library links Cocoa for SWELL's module stub
+# already. Not in the Catch2 suite: the decision it serves is in the header.
+set(SESH_AI_PANEL_KEY_EVENT_FORWARDING_MACOS_SOURCE
+	"${CMAKE_CURRENT_SOURCE_DIR}/src/entry/panel_key_event_forwarding_macos.mm"
+)
+
+if(SESH_AI_PLATFORM_MACOS)
+	list(APPEND SESH_AI_SOURCES "${SESH_AI_PANEL_KEY_EVENT_FORWARDING_MACOS_SOURCE}")
+endif()
+# The second, for the same reason. src/ui/application_exception_handling_macos.mm
+# registers NSApplicationCrashOnExceptions = NO after CefInitialize, which Chromium's
+# mac_init sets to YES for the whole process; src/ui/application_exception_handling.h
+# says why. It needs Foundation, which Cocoa brings in. The Catch2 suite compiles it too.
+set(SESH_AI_APPLICATION_EXCEPTION_HANDLING_MACOS_SOURCE
+	"${CMAKE_CURRENT_SOURCE_DIR}/src/ui/application_exception_handling_macos.mm"
+)
+if(SESH_AI_PLATFORM_MACOS)
+	list(APPEND SESH_AI_SOURCES "${SESH_AI_APPLICATION_EXCEPTION_HANDLING_MACOS_SOURCE}")
 endif()
 
 # ---------------------------------------------------------------------------
@@ -1471,7 +1513,43 @@ if(NOT SESH_AI_LIBRARY_MISSING_PREREQUISITES)
 		)
 	endif()
 
+	# CEF's process sandbox is off on every platform, and on macOS and Linux the helpers
+	# are built without CEF's sandbox support to match.
+	#
+	# The extension runs CEF with `no_sandbox` (`process_sandbox_enabled` in
+	# src/ui/ui_host.h has the reasons). Chromium's sandbox assumes it owns the host
+	# process and its bundle or install, and inside REAPER it owns neither: on macOS a
+	# sandboxed helper may only read the host's main bundle, REAPER.app, and so cannot
+	# load the framework from UserPlugins; on Linux it needs a root-owned setuid
+	# chrome-sandbox beside REAPER's executable. With USE_SANDBOX on, CEF defines
+	# CEF_USE_SANDBOX on macOS and Linux, and cefsimple's helper, which ours follows,
+	# would enter the sandbox before loading the framework. The helper's source now
+	# stops the build if CEF_USE_SANDBOX is defined.
+	#
+	# A normal variable rather than a cache entry. CEF declares `option(USE_SANDBOX ...
+	# ON)` in cef_variables.cmake, which find_package includes into this scope, and under
+	# policy CMP0077 (NEW from cmake_minimum_required 3.13) option() leaves an existing
+	# normal variable alone. So a build directory configured before this change, with
+	# USE_SANDBOX=ON in its cache, also builds with it off.
+	#
+	# Windows keeps CEF's default. There USE_SANDBOX links no sandbox library: it only
+	# defines CEF_USE_BOOTSTRAP, which nothing here reads, and CEF_API_VERSION=
+	# CEF_API_VERSION_LAST, which the API-version derivation below copies from the
+	# wrapper to the extension (task 32.1). Turning it off would move both to CEF's
+	# experimental API, a change of its own that no local build can check.
+	if(NOT SESH_AI_PLATFORM_WINDOWS)
+		set(USE_SANDBOX OFF)
+	endif()
+
 	find_package(CEF REQUIRED)
+
+	if(NOT SESH_AI_PLATFORM_WINDOWS AND USE_SANDBOX)
+		message(FATAL_ERROR
+			"Sesh AI extension: USE_SANDBOX is on for a macOS or Linux build. The extension runs "
+			"CEF with no_sandbox, and its helper is built without CEF's sandbox support; see the "
+			"comment above this check in CMakeLists.txt."
+		)
+	endif()
 
 	# Undo CEF's deployment target, which it sets without asking.
 	#
@@ -1592,8 +1670,9 @@ if(NOT SESH_AI_LIBRARY_MISSING_PREREQUISITES)
 	#                       for bootstrap.exe in place of wWinMain. The extension is
 	#                       not a bootstrap client DLL, so defining it would be a
 	#                       false claim with no effect.
-	#   CEF_USE_SANDBOX     macOS and Linux with USE_SANDBOX. Read by the helper's own
-	#                       source, which gets it from CEF's lists, and nothing else.
+	#   CEF_USE_SANDBOX     macOS and Linux with USE_SANDBOX, which this build turns off
+	#                       there (before find_package(CEF) above), so it is never
+	#                       defined. The helper's source refuses to compile if it is.
 	#   __STDC_CONSTANT_MACROS, __STDC_FORMAT_MACROS
 	#                       Change only C99 macros in the system's stdint.h and
 	#                       inttypes.h, not a layout.
@@ -1663,8 +1742,8 @@ if(NOT SESH_AI_LIBRARY_MISSING_PREREQUISITES)
 		set(SESH_AI_CEF_RUNTIME_ARTIFACT_KIND "shared_library")
 		set(SESH_AI_CEF_IMPORT_LIBRARY "${CEF_BINARY_DIR}/libcef.lib")
 	else()
-		# libcef.so, loaded from an rpath-relative directory. The sandbox helper
-		# needs its own placement and permissions.
+		# libcef.so, loaded from an rpath-relative directory. CEF's chrome-sandbox is
+		# not placed beside it, because the sandbox is off (see USE_SANDBOX above).
 		set(SESH_AI_CEF_RUNTIME_ARTIFACT "${CEF_BINARY_DIR}/libcef.so")
 		set(SESH_AI_CEF_RUNTIME_ARTIFACT_KIND "shared_library")
 	endif()
@@ -1954,8 +2033,25 @@ else()
 		PROPERTIES INCLUDE_DIRECTORIES "$<TARGET_PROPERTY:OpenSSL::SSL,INTERFACE_INCLUDE_DIRECTORIES>"
 	)
 
+	# The io_context the Socket.IO client runs on (task 40.2). socket_io_executor.cpp
+	# is the one extension source that includes asio, so it alone gets the asio tree
+	# fetched above and the definition the library is built with. asio 1.11 names
+	# std::result_of, which C++20 removed and this target compiles as C++20, so the
+	# libc++ and MSVC switches that keep it are set for this file only. libstdc++ still
+	# declares it in C++20 and needs neither.
+	set_source_files_properties("${CMAKE_CURRENT_SOURCE_DIR}/src/transport/socket_io_executor.cpp"
+		PROPERTIES
+			INCLUDE_DIRECTORIES "${sesh_ai_asio_SOURCE_DIR}/asio/include"
+			COMPILE_DEFINITIONS "ASIO_STANDALONE;_LIBCPP_ENABLE_CXX20_REMOVED_TYPE_TRAITS;_HAS_DEPRECATED_RESULT_OF=1;_SILENCE_CXX17_RESULT_OF_DEPRECATION_WARNING"
+	)
+
 	if(SESH_AI_PLATFORM_MACOS)
 		target_link_libraries(sesh_ai_extension PRIVATE "-framework Security" "-framework CoreFoundation")
+
+		# NSApp and NSWindow for src/entry/panel_key_event_forwarding_macos.mm. SWELL's
+		# module stub links Cocoa too, further down; named here as well so the
+		# forwarder does not depend on that block.
+		target_link_libraries(sesh_ai_extension PRIVATE "-framework Cocoa")
 	elseif(SESH_AI_PLATFORM_WINDOWS)
 		target_link_libraries(sesh_ai_extension PRIVATE crypt32)
 	endif()
@@ -2088,6 +2184,20 @@ else()
 	# it has no business being produced from files that failed verification. The
 	# verification target is already in ALL; this orders it before the compile.
 	add_dependencies(sesh_ai_extension sesh_ai_verify_schema_bundle)
+
+	# The bundle beside the binary, as sesh_ai_schemas/ (task 45.2). The Envelope Codec
+	# and the sign-in gate load it when the extension loads
+	# (src/entry/schema_bundle_directory.h), so a development build finds it in bin/ the
+	# way an installed one finds it in UserPlugins. Copied from the directory the
+	# verification target checked, after every link; the install rules install the same
+	# files. The name is SESH_AI_SCHEMA_BUNDLE_DIRECTORY_NAME, set above.
+	add_custom_command(TARGET sesh_ai_extension POST_BUILD
+		COMMAND "${CMAKE_COMMAND}" -E copy_directory
+			"${SESH_AI_SCHEMA_DIRECTORY}"
+			"$<TARGET_FILE_DIR:sesh_ai_extension>/${SESH_AI_SCHEMA_BUNDLE_DIRECTORY_NAME}"
+		COMMENT "Placing the vendored schema bundle beside the extension binary"
+		VERBATIM
+	)
 
 	message(STATUS "Sesh AI extension: shared library target sesh_ai_extension configured")
 endif()
@@ -2231,17 +2341,19 @@ endfunction()
 #            Chromium Embedded Framework.framework/
 #            Sesh AI Helper.app/, and the (Alerts), (GPU), (Plugin) and (Renderer) ones
 #            sesh_ai_ui/
+#            sesh_ai_schemas/
 #
 #   Windows  reaper_sesh_ai.dll, sesh_ai_cef_helper.exe, libcef.dll and the rest of
 #            CEF_BINARY_FILES, CEF_RESOURCE_FILES (the .pak files, icudtl.dat,
-#            locales/ trimmed to SESH_AI_CEF_KEPT_LOCALES), sesh_ai_ui/
+#            locales/ trimmed to SESH_AI_CEF_KEPT_LOCALES), sesh_ai_ui/, sesh_ai_schemas/
 #
 #   Linux    reaper_sesh_ai.so, sesh_ai_cef_helper, libcef.so and the rest of
-#            CEF_BINARY_FILES including chrome-sandbox, CEF_RESOURCE_FILES with locales/
-#            trimmed the same way, sesh_ai_ui/
+#            CEF_BINARY_FILES except chrome-sandbox, CEF_RESOURCE_FILES with locales/
+#            trimmed the same way, sesh_ai_ui/, sesh_ai_schemas/
 #
-# The build produces the same layout in bin/, so a development build resolves end to end
-# with nothing but sesh_ai_ui/ missing. Task 27.1's install rules install from here.
+# The build produces the same layout in bin/, sesh_ai_schemas/ included, so a development
+# build resolves end to end with nothing but sesh_ai_ui/ missing. Task 27.1's install
+# rules install from here.
 #
 # Why each piece is where it is:
 #
@@ -2590,6 +2702,16 @@ elseif(SESH_AI_CEF_FOUND)
 	set(sesh_ai_cef_runtime_outputs "")
 
 	foreach(sesh_ai_cef_runtime_file IN LISTS CEF_BINARY_FILES)
+		# Linux's setuid sandbox helper. Not copied, so not installed: the extension runs
+		# CEF with no_sandbox, which never starts it, and an extension unpacked into a
+		# producer's UserPlugins could not make it root-owned and setuid in any case. Where
+		# Chromium would look for it is beside REAPER's executable, not this directory
+		# (`SetuidSandboxHost::GetSandboxBinaryPath` in
+		# sandbox/linux/suid/client/setuid_sandbox_host.cc at 154.0.8037.58).
+		if(sesh_ai_cef_runtime_file STREQUAL "chrome-sandbox")
+			continue()
+		endif()
+
 		list(APPEND sesh_ai_cef_runtime_file_sources "${CEF_BINARY_DIR}/${sesh_ai_cef_runtime_file}")
 		list(APPEND sesh_ai_cef_runtime_file_outputs "${SESH_AI_RUNTIME_OUTPUT_DIRECTORY}/${sesh_ai_cef_runtime_file}")
 	endforeach()
@@ -2676,40 +2798,6 @@ elseif(SESH_AI_CEF_FOUND)
 
 	set(SESH_AI_CEF_RUNTIME_TARGET sesh_ai_cef_runtime)
 
-	if(SESH_AI_PLATFORM_LINUX)
-		# -------------------------------------------------------------------
-		# chrome-sandbox (requirement 15.7's "process sandboxing on Linux")
-		#
-		# Copied above with the rest of CEF_BINARY_FILES, beside the helper. Chromium
-		# only uses it when it is owned by root with mode 4755, which no build step can
-		# arrange, so this prints the command CEF's own SET_LINUX_SUID_PERMISSIONS prints
-		# for cefsimple, and the permissions are installation's job. The install rules
-		# below install it and print the same command for the installed copy.
-		#
-		# Placing it is not enough on its own, and nothing in this build changes that.
-		# Chromium looks for chrome-sandbox beside the host executable, which is REAPER's,
-		# or at CHROME_DEVEL_SANDBOX when the host executable is owned by the user running
-		# it (`SetuidSandboxHost::GetSandboxBinaryPath` in
-		# sandbox/linux/suid/client/setuid_sandbox_host.cc at 154.0.8037.58). CEF has no
-		# setting for it. And Chromium only reaches for it at all when unprivileged user
-		# namespaces are unavailable; where they are, the namespace sandbox is used and
-		# chrome-sandbox is never run. Without either sandbox Chromium stops rather than
-		# run the renderer unsandboxed, unless CEF is told `no_sandbox`, which is the
-		# only development mode that needs neither. The extension does not do that:
-		# `process_sandbox_enabled` is true on Linux (src/ui/ui_host.h). Whether REAPER
-		# on the supported distributions gets the namespace sandbox is task 28's to find.
-		# -------------------------------------------------------------------
-		SET_LINUX_SUID_PERMISSIONS(sesh_ai_cef_subprocess_helper
-			"${SESH_AI_RUNTIME_OUTPUT_DIRECTORY}/chrome-sandbox"
-		)
-
-		message(STATUS
-			"Sesh AI extension: chrome-sandbox is copied beside the helper without the root "
-			"ownership and setuid bit Chromium requires of it; the build prints the command "
-			"that sets them"
-		)
-	endif()
-
 	unset(sesh_ai_cef_runtime_file)
 	unset(sesh_ai_cef_kept_locale)
 	unset(sesh_ai_cef_locale_file_source)
@@ -2750,15 +2838,16 @@ endif()
 #            SESH_AI_CEF_KEPT_LOCALES
 #            Sesh AI Helper.app/, and the (Alerts), (GPU), (Plugin) and (Renderer) ones
 #            sesh_ai_ui/
+#            sesh_ai_schemas/
 #            sesh_ai_licenses/
 #
 #   Windows  reaper_sesh_ai.dll, sesh_ai_cef_helper.exe, CEF_BINARY_FILES,
 #            CEF_RESOURCE_FILES with locales/ trimmed to SESH_AI_CEF_KEPT_LOCALES,
-#            sesh_ai_ui/, sesh_ai_licenses/
+#            sesh_ai_ui/, sesh_ai_schemas/, sesh_ai_licenses/
 #
-#   Linux    reaper_sesh_ai.so, sesh_ai_cef_helper, CEF_BINARY_FILES including
+#   Linux    reaper_sesh_ai.so, sesh_ai_cef_helper, CEF_BINARY_FILES except
 #            chrome-sandbox, CEF_RESOURCE_FILES with locales/ trimmed to
-#            SESH_AI_CEF_KEPT_LOCALES, sesh_ai_ui/, sesh_ai_licenses/
+#            SESH_AI_CEF_KEPT_LOCALES, sesh_ai_ui/, sesh_ai_schemas/, sesh_ai_licenses/
 #
 # What does not ship: the Windows import library (below, with the extension binary),
 # the Vite source map (with the chat panel's files), and this repository's SECURITY.md
@@ -2850,6 +2939,19 @@ if(TARGET sesh_ai_extension)
 		DESTINATION "${SESH_AI_APPLICATION_ASSET_DIRECTORY_NAME}"
 		PATTERN "*.map" EXCLUDE
 		PATTERN "${SESH_AI_UI_BUNDLED_PACKAGE_NOTICES_FILE_NAME}" EXCLUDE
+	)
+
+	# -----------------------------------------------------------------------
+	# The vendored schema bundle (task 45.2, requirement 20.1)
+	#
+	# The extension validates every envelope, and the two sign-in bridge messages,
+	# against these files at run time, and loads them from sesh_ai_schemas/ beside its
+	# binary (src/entry/schema_bundle_directory.h). Installed from the repository's
+	# schemas/, which the build verified against MANIFEST.json, so what ships is what was
+	# checked. The manifest ships too: it is what the extension looks for.
+	# -----------------------------------------------------------------------
+	install(DIRECTORY "${SESH_AI_SCHEMA_DIRECTORY}/"
+		DESTINATION "${SESH_AI_SCHEMA_BUNDLE_DIRECTORY_NAME}"
 	)
 
 	# -----------------------------------------------------------------------
@@ -2973,8 +3075,7 @@ if(TARGET sesh_ai_extension)
 			get_filename_component(sesh_ai_cef_runtime_file_name "${sesh_ai_cef_runtime_file}" NAME)
 
 			# libvulkan.so.1 is why the version suffix is matched.
-			if(sesh_ai_cef_runtime_file_name MATCHES "\\.(dll|exe|so)(\\.[0-9]+)*$"
-				OR sesh_ai_cef_runtime_file_name STREQUAL "chrome-sandbox")
+			if(sesh_ai_cef_runtime_file_name MATCHES "\\.(dll|exe|so)(\\.[0-9]+)*$")
 				list(APPEND sesh_ai_cef_installed_programs "${sesh_ai_cef_runtime_file}")
 			else()
 				list(APPEND sesh_ai_cef_installed_data_files "${sesh_ai_cef_runtime_file}")
@@ -2990,22 +3091,9 @@ if(TARGET sesh_ai_extension)
 		unset(sesh_ai_cef_installed_programs)
 		unset(sesh_ai_cef_installed_data_files)
 
-		if(SESH_AI_PLATFORM_LINUX)
-			# chrome-sandbox is installed mode 755 and owned by whoever installed it.
-			# Chromium uses it only when it is owned by root with mode 4755, and an
-			# install rule cannot make a file setuid root. Setting that belongs to the
-			# producer's installation instructions or to a package's install step, as
-			# 26.2 decided for the build tree, so this prints the command for the
-			# installed copy the way the build prints it for bin/.
-			install(CODE "
-				message(STATUS
-					\"Sesh AI extension: chrome-sandbox is installed without the root ownership and \"
-					\"setuid bit Chromium requires of it. The producer's installation, or a package, \"
-					\"sets them: sudo chown root:root '\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/chrome-sandbox' \"
-					\"&& sudo chmod 4755 '\$ENV{DESTDIR}\${CMAKE_INSTALL_PREFIX}/chrome-sandbox'\"
-				)
-			")
-		endif()
+		# Nothing about chrome-sandbox. The build no longer copies it beside the binary
+		# (see "libcef and its companions" above), so it is not in
+		# SESH_AI_CEF_RUNTIME_FILES_BESIDE_BINARY and is never installed.
 	endif()
 
 	# -----------------------------------------------------------------------

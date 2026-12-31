@@ -19,6 +19,8 @@
 		"lint:fix": "eslint . --fix"
 	},
 	"dependencies": {
+		"@fontsource/ibm-plex-mono": "6.0.1",
+		"@fontsource/inter": "6.0.1",
 		"i18next": "26.4.2",
 		"react": "19.3.0",
 		"react-dom": "19.3.0",

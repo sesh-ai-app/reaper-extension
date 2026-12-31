@@ -1,0 +1,58 @@
+/*
+ * The ReaCast details, held above the transcript while the producer copies them. The
+ * values are IBM Plex Mono and selectable as a whole, because they are transcribed by
+ * hand (requirement 16.2). Capped in height so a short dock keeps its transcript.
+ */
+
+.stream-ingest-details {
+	display: flex;
+	flex-direction: column;
+	gap: 0.25rem;
+	max-height: 40vh;
+	padding: 0.5rem 0.75rem;
+	overflow-y: auto;
+	border: 1px solid var(--sesh-border);
+	border-left: 3px solid var(--sesh-green);
+	border-radius: 6px;
+	background: var(--sesh-surface);
+	font-size: 0.8125rem;
+}
+
+.stream-ingest-details__heading {
+	font-size: 0.8125rem;
+	font-weight: 600;
+}
+
+.stream-ingest-details__explanation,
+.stream-ingest-details__expiry {
+	color: var(--sesh-text-muted);
+}
+
+.stream-ingest-details__fields {
+	display: grid;
+	grid-template-columns: max-content minmax(0, 1fr);
+	gap: 0.1875rem 0.75rem;
+	align-items: baseline;
+}
+
+.stream-ingest-details__fields dt {
+	color: var(--sesh-text-muted);
+}
+
+.stream-ingest-details__fields code {
+	font-size: 0.8125rem;
+	overflow-wrap: anywhere;
+	user-select: all;
+}
+
+.stream-ingest-details__expiry {
+	font-family: var(--sesh-font-mono);
+	font-size: 0.75rem;
+}
+
+/* Too narrow for a label column: each label sits above its value. */
+@container (max-width: 22rem) {
+	.stream-ingest-details__fields {
+		grid-template-columns: minmax(0, 1fr);
+	}
+}

@@ -85,7 +85,7 @@ namespace {
 	//
 	// Returns empty rather than failing when the directory is not there, and the cases
 	// that use it skip. A bundle that is missing is a build failure already — the
-	// verification target hashes all 65 files on every build — so a test failing here
+	// verification target hashes all 67 files on every build — so a test failing here
 	// would only be a second, less informative report of the same thing.
 	std::filesystem::path locate_schema_directory()
 	{
@@ -372,8 +372,8 @@ TEST_CASE("the distinct schema paths come to the bundle's file count", "[schemas
 	REQUIRE(std::is_sorted(schema_paths.begin(), schema_paths.end()));
 	REQUIRE(std::adjacent_find(schema_paths.begin(), schema_paths.end()) == schema_paths.end());
 
-	// And the division the steering states: 42 tool output schemas, 6 CEF bridge view
-	// models, 17 envelope and message payload schemas. The three are counted
+	// And the division the steering states: 42 tool output schemas, 8 CEF bridge
+	// schemas, 17 envelope and message payload schemas. The three are counted
 	// separately and summed, so a file moving between categories is a failure here
 	// rather than a total that still adds up.
 	const auto count_paths_under = [&schema_paths](std::string_view directory_prefix) {

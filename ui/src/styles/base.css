@@ -1,0 +1,153 @@
+/*
+ * What every surface of the panel shares: the page itself, the type scale, focus, the two
+ * button styles, and the visually hidden utility. Colors and fonts are the `--sesh-*`
+ * tokens in `brand-tokens.css` (branding/Sesh-AI-Branding-v0.2.md, sections 3, 4 and 6).
+ *
+ * The page never scrolls. The panel is docked in REAPER, often about 320 px tall, and the
+ * transcript is the one region that scrolls (`App.css`), so the prompt box and the header
+ * stay where the producer left them.
+ *
+ * Contrast, measured with the WCAG 2 relative-luminance formula against the token values:
+ * text on bg 14.4:1 and on surface 12.3:1; muted text on bg 7.5:1 and on surface 6.4:1;
+ * green on bg 6.6:1 and on surface 5.6:1; bg text on a green button 6.6:1. The focus ring
+ * is green, 6.6:1 against bg and 5.6:1 against surface, above the 3:1 non-text minimum.
+ */
+
+*,
+*::before,
+*::after {
+	box-sizing: border-box;
+}
+
+html,
+body,
+#root {
+	height: 100%;
+	margin: 0;
+	overflow: hidden;
+}
+
+body {
+	background: var(--sesh-bg);
+	color: var(--sesh-text);
+	font-family: var(--sesh-font-ui);
+	font-size: 0.875rem;
+	line-height: 1.5;
+	-webkit-font-smoothing: antialiased;
+	-moz-osx-font-smoothing: grayscale;
+}
+
+h1,
+h2,
+h3,
+p,
+ol,
+ul,
+dl,
+dd,
+pre {
+	margin: 0;
+}
+
+code,
+pre,
+kbd,
+samp {
+	font-family: var(--sesh-font-mono);
+}
+
+button,
+input,
+textarea {
+	font: inherit;
+	color: inherit;
+}
+
+/* Thin, dark scrollbars, so the transcript's does not glare beside REAPER's. */
+* {
+	scrollbar-color: var(--sesh-border) transparent;
+	scrollbar-width: thin;
+}
+
+/* One focus treatment everywhere: keyboard focus is visible on every dark surface. */
+:focus-visible {
+	outline: 2px solid var(--sesh-green);
+	outline-offset: 2px;
+}
+
+/* The guide's filled primary action: green with dark text (section 3). */
+.button-primary,
+.button-secondary {
+	display: inline-flex;
+	align-items: center;
+	justify-content: center;
+	min-height: 2rem;
+	padding: 0.3125rem 0.875rem;
+	border: 1px solid transparent;
+	border-radius: 6px;
+	font-weight: 600;
+	line-height: 1.25;
+	text-decoration: none;
+	white-space: nowrap;
+	cursor: pointer;
+}
+
+.button-primary {
+	border-color: var(--sesh-green);
+	background: var(--sesh-green);
+	color: var(--sesh-bg);
+}
+
+.button-primary:hover:not(:disabled) {
+	filter: brightness(1.1);
+}
+
+.button-primary:active:not(:disabled) {
+	filter: brightness(0.92);
+}
+
+.button-secondary {
+	border-color: var(--sesh-border);
+	background: transparent;
+	color: var(--sesh-text);
+	font-weight: 500;
+}
+
+.button-secondary:hover:not(:disabled) {
+	border-color: var(--sesh-eggplant);
+	background: var(--sesh-surface);
+}
+
+.button-secondary:active:not(:disabled) {
+	background: var(--sesh-border);
+}
+
+.button-primary:disabled,
+.button-secondary:disabled {
+	border-color: var(--sesh-border);
+	background: transparent;
+	color: var(--sesh-text-muted);
+	filter: none;
+	cursor: default;
+}
+
+/* Motion is only ever a short color change, and none at all when it is not wanted. */
+@media (prefers-reduced-motion: no-preference) {
+	.button-primary,
+	.button-secondary {
+		transition: background-color 120ms ease-out, border-color 120ms ease-out, filter 120ms ease-out;
+	}
+}
+
+/* Read by screen readers, and takes no space on screen. */
+.visually-hidden {
+	position: absolute;
+	width: 1px;
+	height: 1px;
+	margin: -1px;
+	padding: 0;
+	overflow: hidden;
+	clip-path: inset(50%);
+	white-space: nowrap;
+	border: 0;
+}

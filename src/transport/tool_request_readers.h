@@ -73,15 +73,14 @@
 // selectors in, and the two sides agree because both read the same payload to decide it;
 // `read_track_selectors` is the one statement of that order.
 //
-// `set_track_state` and `list_tracks` are the exception and it is worth being plain
-// about. Their requests hold GUIDs, their readers are handed the payload alone, and
-// `trackSelector` admits a name pattern that only the Object Resolver can turn into a
-// GUID. So a pattern in those two tools is reported as an input this build cannot read,
-// with a message telling the agent to address the track by the GUID the project context
-// already gave it. The alternatives were worse: dropping the selector would widen
-// `list_tracks` to the whole project, which answers a different question, and
-// substituting a placeholder would have `set_track_state` report a track as unknown when
-// resolution had just proved it exists.
+// `set_track_state` and `list_tracks` take the general `trackSelector` like every other
+// track-addressing tool, but their readers are handed the payload alone. So each reader
+// keeps one slot per selector, in selector order — the `guid` when the selector carried
+// one, empty for a `namePattern` — and `track_state_tools.h`'s registration writes the
+// resolved GUIDs over those slots before the handler runs. A pattern that matched no
+// track or several never gets that far: the Tool Executor refuses the call with
+// `unresolved_track_selector` or `ambiguous_track_selector`, as it does for every tool,
+// with the ambiguous candidates' names and GUIDs attached so the agent can retry.
 
 #ifndef SESH_AI_TRANSPORT_TOOL_REQUEST_READERS_H
 #define SESH_AI_TRANSPORT_TOOL_REQUEST_READERS_H
@@ -251,11 +250,48 @@ namespace sesh_ai::transport {
 	// Shared field shapes
 	// ---------------------------------------------------------------------------
 
-	// The GUID a `trackSelector` carries, for the two tools whose per-entry request holds
-	// a GUID and whose reader never sees the resolved targets. See the file comment on why
-	// a name pattern is reported rather than dropped or stood in for.
+	// One `trackSelector`'s slot in a request that holds GUIDs: the `guid` when the
+	// selector carried one, and empty for a `namePattern`, whose GUID only target
+	// resolution can supply. See the file comment on how the slot is filled.
+	//
+	// A selector that is neither is recorded, the same problem `read_track_selector`
+	// records in `tool_call_reader.h`, so both readers refuse the same payloads.
 	template <typename JsonValue>
-	std::string read_track_selector_identifier(
+	std::string read_track_selector_slot(
+		ToolInputReader<JsonValue>& parent,
+		const JsonValue& selector,
+		const char* field_name)
+	{
+		if (!selector.is_object()) {
+			parent.record_problem(
+				std::string{"\""} + field_name + "\" holds an entry that is not a track selector");
+
+			return std::string{};
+		}
+
+		ToolInputReader<JsonValue> selector_reader = parent.reader_for(selector);
+
+		if (selector_reader.has("guid")) {
+			return selector_reader.required_identifier("guid");
+		}
+
+		if (selector_reader.has("namePattern")) {
+			// Read only so that a pattern that is not a non-empty string is recorded,
+			// as `read_track_selector` records it. The value itself is the resolver's.
+			static_cast<void>(selector_reader.required_identifier("namePattern"));
+
+			return std::string{};
+		}
+
+		parent.record_problem(
+			std::string{"\""} + field_name + "\" carries neither a guid nor a namePattern");
+
+		return std::string{};
+	}
+
+	// A required single selector field, as a slot.
+	template <typename JsonValue>
+	std::string read_required_track_selector_slot(
 		ToolInputReader<JsonValue>& parent,
 		const char* field_name)
 	{
@@ -270,26 +306,7 @@ namespace sesh_ai::transport {
 			return std::string{};
 		}
 
-		ToolInputReader<JsonValue> selector_reader = parent.reader_for(*selector);
-
-		if (selector_reader.has("guid")) {
-			return selector_reader.required_identifier("guid");
-		}
-
-		if (selector_reader.has("namePattern")) {
-			parent.record_problem(
-				std::string{"\""} + field_name
-					+ "\" addresses a track by name pattern, and this tool reads its input without "
-					  "the resolution a pattern needs — address the track by the guid the project "
-					  "context reported");
-
-			return std::string{};
-		}
-
-		parent.record_problem(
-			std::string{"\""} + field_name + "\" carries neither a guid nor a namePattern");
-
-		return std::string{};
+		return read_track_selector_slot(parent, *selector, field_name);
 	}
 
 	// `timeSignature` on a tempo point. Absent keeps the preceding signature, which is
@@ -841,7 +858,7 @@ namespace sesh_ai::transport {
 			ToolInputReader<JsonValue> change_reader = reader.reader_for(element);
 
 			daw::tools::track_state_change change;
-			change.track_guid = read_track_selector_identifier(change_reader, "track");
+			change.track_guid = read_required_track_selector_slot(change_reader, "track");
 			change.name = change_reader.optional_string("name");
 			change.alias = change_reader.optional_string("alias");
 			change.volume_decibels = change_reader.optional_number("volume");
@@ -870,32 +887,15 @@ namespace sesh_ai::transport {
 			return request;
 		}
 
+		// One slot per selector, kept even when a pattern leaves it empty, so that slot
+		// `n` lines up with resolved target `n`. Skipping a pattern would shift every
+		// later GUID onto the wrong selector.
 		for (const JsonValue& element : *tracks) {
-			if (!element.is_object()) {
-				reader.record_problem("\"tracks\" holds an entry that is not a track selector");
+			request.track_guids.push_back(read_track_selector_slot(reader, element, "tracks"));
 
+			if (reader.anything_recorded()) {
 				return request;
 			}
-
-			ToolInputReader<JsonValue> selector_reader = reader.reader_for(element);
-
-			if (selector_reader.has("namePattern")) {
-				reader.record_problem(
-					"\"tracks\" addresses a track by name pattern, and this tool reads its input "
-					"without the resolution a pattern needs — address the track by the guid the "
-					"project context reported");
-
-				return request;
-			}
-
-			if (!selector_reader.has("guid")) {
-				reader.record_problem(
-					"\"tracks\" holds a selector carrying neither a guid nor a namePattern");
-
-				return request;
-			}
-
-			request.track_guids.push_back(selector_reader.required_identifier("guid"));
 		}
 
 		return request;

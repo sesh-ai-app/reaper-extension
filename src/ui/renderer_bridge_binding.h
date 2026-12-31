@@ -17,7 +17,7 @@
 // `-fno-exceptions` and `-fno-rtti` (task 26.1). So nothing here throws, nothing here
 // uses `dynamic_cast` or `typeid`, and it includes nothing but the standard library. It
 // deliberately does not include `ui/ui_host.h`: the helper needs none of the contract,
-// and the renderer should not be the place that knows the ten message names (see
+// and the renderer should not be the place that knows the twelve message names (see
 // "Validation is the browser's" below).
 //
 // ---------------------------------------------------------------------------
@@ -83,7 +83,7 @@
 // JavaScript error, which `sendRawBridgeMessage` already reports as `transport_threw`.
 // An empty string is passed on: `UiHost::receive_from_javascript` refuses it.
 //
-// Whether the name is one of the three that travel from JavaScript, whether the payload
+// Whether the name is one of the four that travel from JavaScript, whether the payload
 // has the properties its schema requires, and whether a confirmation decision agrees
 // with its message name are all `ui/bridge_parsing.h`'s, on the browser side, on
 // REAPER's main thread. Checking them here as well would be a second copy of the

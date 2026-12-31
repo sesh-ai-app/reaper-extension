@@ -28,6 +28,7 @@ import { useTranslation } from 'react-i18next';
 
 import type { ScriptDownloadPayload } from '../bridge/payloads';
 import { formatExpiryTimestamp, parseExpiryTimestamp, useExpiryClock } from './expiry';
+import './script-download-list.css';
 
 /** SI, so a producer reading `4.2 kB` sees the same number their file manager shows. */
 const bytesPerKilobyte = 1_000;
@@ -94,7 +95,7 @@ function ScriptDownload({ download, isStale }: ScriptDownloadProps) {
 						)}
 
 						<a
-							className="script-download-list__link"
+							className="script-download-list__link button-primary"
 							href={download.downloadUrl}
 							download={download.fileName}
 							rel="noreferrer noopener"

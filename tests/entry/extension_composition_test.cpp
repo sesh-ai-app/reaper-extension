@@ -164,6 +164,11 @@ TEST_CASE("a tool call routed through the bound router reaches the executor", "[
 		REQUIRE(queued.size() == 1);
 		REQUIRE(queued.front().type == "response:list_tracks");
 		REQUIRE(queued.front().request_id == "call-1");
+
+		// One line as it arrived and one as its result was queued, in that order.
+		REQUIRE(composed.diagnostic_lines().size() == 2);
+		REQUIRE(composed.diagnostic_lines()[0] == "Tool request received: list_tracks requestId=call-1.");
+		REQUIRE(composed.diagnostic_lines()[1] == "Tool result queued: response:list_tracks requestId=call-1 outcome=ok.");
 	}
 
 	SECTION("an unknown tool still gets a response, naming the tool")
@@ -187,6 +192,8 @@ TEST_CASE("a tool call routed through the bound router reaches the executor", "[
 		// requirement 5.8's ignored envelope type.
 		REQUIRE(log.lines_written() == 0);
 		REQUIRE(log.lines_dropped() == 0);
+
+		REQUIRE(composed.any_diagnostic_line_mentions("response:polish_the_mix requestId=call-2 outcome=unknown tool"));
 	}
 
 	SECTION("the executor's schema answer crosses the queue with the envelope")
@@ -203,6 +210,8 @@ TEST_CASE("a tool call routed through the bound router reaches the executor", "[
 
 		REQUIRE(queued.size() == 1);
 		REQUIRE(queued.front().payload_schema_path_override == tool_result_refusal_schema_path);
+
+		REQUIRE(composed.any_diagnostic_line_mentions("requestId=call-3 outcome=refused (unresolved_track_selector)"));
 	}
 
 	SECTION("a framework partial is validated against the partial contract, not the tool's schema")
@@ -223,6 +232,8 @@ TEST_CASE("a tool call routed through the bound router reaches the executor", "[
 		REQUIRE(queued.size() == 1);
 		REQUIRE(queued.front().payload_schema_path_override
 			== tool_result_partial_contract_schema_path);
+
+		REQUIRE(composed.any_diagnostic_line_mentions("requestId=call-4 outcome=partial (0 of 1 applied, first failure "));
 	}
 
 	SECTION("nothing is remembered between calls")
@@ -459,7 +470,7 @@ TEST_CASE("the bridge's inbound half answers where it should", "[composition][br
 	SECTION("a view model arriving from JavaScript is refused on its declared direction")
 	{
 		// The bridge pointed the wrong way round. `ui_host.h` declares which direction
-		// each of the ten names travels, so this is answered from the contract rather
+		// each of the twelve names travels, so this is answered from the contract rather
 		// than from a guess about what the name means.
 		REQUIRE_FALSE(composed.send_from_javascript("view:connection_state", "{}"));
 		REQUIRE(composed.graph().dispatcher_sink().refused_message_count() == 1);
@@ -518,6 +529,39 @@ TEST_CASE("the bridge's inbound half answers where it should", "[composition][br
 	}
 }
 
+TEST_CASE("panel:sign_in is routed to the sign-in gate before the bridge parser", "[composition][bridge][sign_in]")
+{
+	// Task 44.1. Handed to the parser it would be read as a prompt and refused for
+	// lacking `promptText`. It is gated on the main thread instead and never queued.
+	ComposedGraph composed;
+
+	REQUIRE(composed.send_from_javascript("panel:sign_in", "{}"));
+	REQUIRE(composed.begin_sign_in_posts() == 1);
+	REQUIRE(composed.graph().dispatcher_sink().panel_request_count() == 1);
+	REQUIRE_FALSE(composed.graph().dispatcher_sink().last_message_problem().has_value());
+	REQUIRE(composed.drain_outbound().empty());
+
+	// A payload the schema refuses is discarded with one line, and nothing is posted.
+	REQUIRE_FALSE(composed.send_from_javascript("panel:sign_in", "{\"again\":true}"));
+	REQUIRE(composed.begin_sign_in_posts() == 1);
+	REQUIRE(composed.sign_in_log_lines().size() == 1);
+	REQUIRE(composed.drain_outbound().empty());
+}
+
+TEST_CASE("the sign-in state reaches the panel through the tick", "[composition][bridge][sign_in]")
+{
+	ComposedGraph composed;
+
+	composed.graph().sign_in_slot().write_view(sesh_ai::tests::sign_in_view_in(sesh_ai::ui::SignInViewState::signed_in));
+
+	REQUIRE(composed.ui_state_publication_requests() == 1);
+
+	composed.graph().ui_state_publisher()();
+
+	REQUIRE(composed.browser_host().count_of("view:sign_in_state") == 1);
+	REQUIRE(composed.graph().main_thread_sign_in().current_state() == sesh_ai::ui::SignInViewState::signed_in);
+}
+
 TEST_CASE("the connection state reaches the panel through the tick", "[composition][bridge]")
 {
 	// The one path in the graph that crosses a thread boundary. The Transport Client
@@ -537,4 +581,131 @@ TEST_CASE("the connection state reaches the panel through the tick", "[compositi
 	composed.graph().ui_state_publisher()();
 
 	REQUIRE(composed.browser_host().count_of("view:connection_state") == 1);
+}
+
+namespace {
+
+	CompositionInboundEnvelope a_stream_envelope(
+		std::string type,
+		std::string_view message_id,
+		std::vector<std::pair<std::string, StubJson>> extra_fields = {})
+	{
+		CompositionInboundEnvelope envelope = an_envelope(std::move(type), "");
+
+		std::vector<std::pair<std::string, StubJson>> fields{
+			{"conversationId", StubJson::string_value("conversation-1")},
+			{"turnId", StubJson::string_value("turn-1")},
+			{"messageId", StubJson::string_value(std::string{message_id})}
+		};
+
+		for (auto& field : extra_fields) {
+			fields.push_back(std::move(field));
+		}
+
+		envelope.payload = StubJson::object_with(std::move(fields));
+
+		return envelope;
+	}
+
+	const sesh_ai_tests::RecordingBrowserHost::PublishedMessage* last_published(
+		const sesh_ai_tests::RecordingBrowserHost& browser_host,
+		std::string_view message_name)
+	{
+		for (auto message = browser_host.published.rbegin(); message != browser_host.published.rend(); ++message) {
+			if (message->message_name == message_name) {
+				return &*message;
+			}
+		}
+
+		return nullptr;
+	}
+
+}
+
+TEST_CASE("a stream envelope asks the tick to publish, and an ignored one does not", "[composition][bridge][stream]")
+{
+	// The live failure behind this case: the presenter changed and nothing asked for a
+	// publish, so `MainThreadDispatcher` never called the publisher and the panel sat on
+	// "working" with neither an answer nor an error.
+	ComposedGraph composed;
+	ExtensionLog log;
+	auto route = bind_envelope_router<CompositionInboundEnvelope>(composed.graph().message_dispatcher(), log);
+
+	route(a_stream_envelope("stream:agent_response_start", "message-1"));
+
+	REQUIRE(composed.ui_state_publication_requests() == 1);
+
+	// A replayed start changes nothing, so it asks for nothing — and says so in the log.
+	route(a_stream_envelope("stream:agent_response_start", "message-1"));
+
+	REQUIRE(composed.ui_state_publication_requests() == 1);
+	REQUIRE(composed.any_diagnostic_line_mentions("Stream Presenter ignored stream:agent_response_start"));
+	REQUIRE(composed.any_diagnostic_line_mentions("messageId=message-1"));
+}
+
+TEST_CASE("confirmation resolved, then error:agent: the panel gets the error and the response ends", "[composition][bridge][stream][confirmation]")
+{
+	// The live sequence from task 48.2: the first leg stops on `tool_use`, the
+	// producer approves, the server resumes the turn under a new message, and the
+	// harness re-invocation fails.
+	ComposedGraph composed;
+	ExtensionLog log;
+	auto route = bind_envelope_router<CompositionInboundEnvelope>(composed.graph().message_dispatcher(), log);
+
+	route(a_stream_envelope("stream:agent_response_start", "message-1"));
+	route(a_stream_envelope("stream:agent_response_stop", "message-1", {
+		{"text", StubJson::string_value("")},
+		{"stopReason", StubJson::string_value("tool_use")},
+		{"deltaCount", StubJson::integer_value(0)}
+	}));
+
+	route(a_confirmation_request("confirm-1"));
+
+	REQUIRE(composed.send_from_javascript(
+		"confirm:approve",
+		"{\"requestId\":\"confirm-1\",\"decision\":\"approved\"}"
+	));
+	REQUIRE(composed.any_diagnostic_line_mentions("Confirmation decision approve for requestId=confirm-1: sent"));
+
+	CompositionInboundEnvelope resolved = an_envelope("confirm:resolved", "confirm-1");
+	resolved.payload = StubJson::object_with({
+		{"requestId", StubJson::string_value("confirm-1")},
+		{"decision", StubJson::string_value("approved")},
+		{"answeringClient", StubJson::string_value("extension")}
+	});
+	route(resolved);
+
+	REQUIRE(composed.any_diagnostic_line_mentions("Confirmation resolved: requestId=confirm-1 decision=approved answeredBy=extension"));
+
+	route(a_stream_envelope("stream:agent_response_start", "message-2"));
+
+	REQUIRE(composed.graph().stream_presenter().current_response().message_id == "message-2");
+	REQUIRE(composed.graph().stream_presenter().response_state() == sesh_ai::ui::ResponseStreamState::streaming);
+
+	CompositionInboundEnvelope agent_error = an_envelope("error:agent", "");
+	agent_error.payload = StubJson::object_with({
+		{"code", StubJson::string_value("stream_failed")},
+		{"message", StubJson::string_value("Sesh AI could not finish that request.")},
+		{"conversationId", StubJson::string_value("conversation-1")},
+		{"turnId", StubJson::string_value("turn-1")}
+	});
+
+	const std::size_t requests_before_error = composed.ui_state_publication_requests();
+
+	route(agent_error);
+
+	REQUIRE(composed.ui_state_publication_requests() > requests_before_error);
+	REQUIRE(composed.any_diagnostic_line_mentions("Received error:agent (code stream_failed); ended the open response."));
+	REQUIRE_FALSE(composed.any_diagnostic_line_mentions("could not finish"));
+
+	composed.graph().ui_state_publisher()();
+
+	const auto* error_view = last_published(composed.browser_host(), "view:stream_error");
+	const auto* response_view = last_published(composed.browser_host(), "view:agent_response");
+
+	REQUIRE(error_view != nullptr);
+	REQUIRE(error_view->serialized_json.find("stream_failed") != std::string::npos);
+	REQUIRE(response_view != nullptr);
+	REQUIRE(response_view->serialized_json.find("message-2") != std::string::npos);
+	REQUIRE(response_view->serialized_json.find("ended") != std::string::npos);
 }

@@ -40,6 +40,23 @@
 		"signInAgain": "Votre authentification n'est plus valide. Authentifiez-vous à nouveau pour vous reconnecter.",
 		"failedAttempts": "Tentatives échouées depuis la dernière connexion : {{attempts}}"
 	},
+	"signIn": {
+		"regionLabel": "Authentification",
+		"signedOut": "Vous n'êtes pas authentifié.",
+		"failed": "L'authentification n'a pas abouti.",
+		"failureReasonLabel": "Motif :",
+		"inProgress": "Authentification en cours.",
+		"signedIn": "Authentifié.",
+		"signInButton": "S'authentifier",
+		"sendRefused": "Le panneau n'a pas pu joindre l'extension, donc l'authentification n'a pas démarré. Réessayez.",
+		"notConfigured": {
+			"heading": "Sesh AI n'est pas configuré",
+			"explanation": "L'authentification et la connexion restent désactivées tant que ces réglages ne sont pas corrigés. Définissez-les comme variables d'environnement ou dans le fichier de réglages de Sesh AI, puis redémarrez REAPER.",
+			"missing": "<settingName>{{setting}}</settingName> est manquant.",
+			"invalid": "<settingName>{{setting}}</settingName> n'est pas valide.",
+			"malformedSettingsFile": "Le fichier de réglages est mal formé, donc aucune de ses valeurs n'a été utilisée."
+		}
+	},
 	"streamError": {
 		"heading": "Un problème est survenu",
 		"dismiss": "Fermer",

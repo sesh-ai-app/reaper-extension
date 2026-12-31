@@ -30,7 +30,8 @@
 // Three things constrain it:
 //
 //   - CEF's browser is a child of the panel window. Destroying a parent under a live
-//     browser is the crash CEF documents, so the window outlives step three.
+//     browser is the crash CEF documents, so the window outlives step four, the CEF
+//     shutdown.
 //   - A docked window has to leave the docker before it is destroyed, or REAPER keeps
 //     a handle to a window that no longer exists.
 //   - Undocking is the dock registration's release, which is step five's.
@@ -39,7 +40,10 @@
 // exit step's `on_exit`. `destroy_window` checks both preconditions rather than trusting
 // the wiring, and refuses by name when either does not hold — a window left alive at
 // unload is a leak, and one destroyed out of order is a crash in a producer's session.
-// The documented order did not change; step five gained a defined last action.
+// Step five gained a defined last action. The order is now unregister the timer, stop
+// the Network Worker, destroy the queues and the dispatcher, shut down CEF, exit (task
+// 45.1 moved the transport from fourth to second); exit is still last, so the window's
+// place in it did not move.
 
 #ifndef SESH_AI_ENTRY_DOCKABLE_PANEL_H
 #define SESH_AI_ENTRY_DOCKABLE_PANEL_H
@@ -268,7 +272,7 @@ namespace sesh_ai::entry {
 		}
 
 		// The window's end, for the exit step's `on_exit` — after `release_all` has
-		// undocked it and after step three has shut the browser down. See the file
+		// undocked it and after step four has shut the browser down. See the file
 		// comment for why it is there.
 		//
 		// Refuses rather than proceeding when either precondition does not hold. The

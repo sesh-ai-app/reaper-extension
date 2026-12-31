@@ -2,9 +2,10 @@
 //
 // One tick of this is the only legal window in the whole extension for a REAPER C
 // API call (requirement 22.3). Each tick drains the inbound queue, routes what it
-// drained, drains the outbound queue, and publishes UI state — in that order, so
-// a result produced while routing this tick leaves on this tick rather than
-// waiting for the next one (requirement 2.1).
+// drained, runs the work other threads requested (the project context snapshot),
+// drains the outbound queue, and publishes UI state — in that order, so a result
+// produced while routing this tick leaves on this tick rather than waiting for the
+// next one (requirement 2.1).
 //
 // The budget is the point of the component. REAPER's timer runs on the same thread
 // that draws REAPER's UI, so time spent here is time REAPER is not repainting.
@@ -76,6 +77,9 @@ namespace sesh_ai::entry {
 
 		bool ui_state_published = false;
 
+		// The requested work threw. See `MainThreadDispatcher::RequestedWork`.
+		bool requested_work_failed = false;
+
 		// True when the tick was skipped because another tick was already in
 		// progress on this thread. See tick().
 		bool reentrant_tick_skipped = false;
@@ -101,17 +105,28 @@ namespace sesh_ai::entry {
 		// what this component fixes now is who publishes and how often.
 		using UiStatePublisher = std::function<void()>;
 
+		// Work another thread asked the main thread to do, because doing it calls
+		// REAPER (requirement 22.3). Runs once per tick, after routing and before the
+		// outbound drain, so an envelope it pushes leaves on the same tick. The callable
+		// decides whether anything was asked for: in production it is
+		// `context::publish_requested_project_context_snapshot`, which exchanges the
+		// snapshot request flag and builds nothing when the flag was clear
+		// (requirement 29.7). Empty means there is none.
+		using RequestedWork = std::function<void()>;
+
 		MainThreadDispatcher(
 			Queues& queues,
 			EnvelopeRouter router,
 			OutboundEnvelopeSender sender,
 			UiStatePublisher ui_state_publisher,
-			TickBudget budget = TickBudget{}
+			TickBudget budget = TickBudget{},
+			RequestedWork requested_work = {}
 		)
 			: queues_{queues},
 			router_{std::move(router)},
 			sender_{std::move(sender)},
 			ui_state_publisher_{std::move(ui_state_publisher)},
+			requested_work_{std::move(requested_work)},
 			budget_{budget}
 		{
 		}
@@ -139,6 +154,7 @@ namespace sesh_ai::entry {
 			tick_in_progress_ = true;
 
 			route_inbound_envelopes(report);
+			run_requested_work(report);
 			send_outbound_envelopes(report);
 			publish_ui_state_if_requested(report);
 
@@ -188,6 +204,20 @@ namespace sesh_ai::entry {
 			report.inbound_work_remains = !queues_.inbound().empty();
 		}
 
+		void run_requested_work(TickReport& report)
+		{
+			if (!requested_work_) {
+				return;
+			}
+
+			// Caught for the same reason a handler is: nothing may unwind into REAPER.
+			try {
+				requested_work_();
+			} catch (...) {
+				report.requested_work_failed = true;
+			}
+		}
+
 		void send_outbound_envelopes(TickReport& report)
 		{
 			if (!sender_) {
@@ -233,6 +263,7 @@ namespace sesh_ai::entry {
 		EnvelopeRouter router_;
 		OutboundEnvelopeSender sender_;
 		UiStatePublisher ui_state_publisher_;
+		RequestedWork requested_work_;
 		TickBudget budget_;
 
 		// Only ever touched on the main thread, so a plain bool is correct.

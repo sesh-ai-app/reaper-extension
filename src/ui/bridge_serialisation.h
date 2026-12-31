@@ -1,6 +1,11 @@
-// The serialisers that turn the six view models into the camelCase JSON the bridge
+// The serialisers that turn the seven view models into the camelCase JSON the bridge
 // carries (design "The CEF bridge contract", requirements 13.1, 13.5, 15.4, 16.1, 16.2,
-// 23.2, 23.7, 3.4).
+// 23.2, 23.7, 3.4, and for the sign-in state 30.1, 30.2, 30.3).
+//
+// The first six are below as they were written. The seventh, `view:sign_in_state`, came
+// later (task 39.5) and differs in two ways, each described at its serialiser: its
+// payload holds the one array of objects any view model carries, and it is validated
+// against its schema before it is sent.
 //
 // `ui/ui_host.h` declares the ten message names and the schema each payload answers to.
 // This header is the other half of that contract: for each of the six view models, the
@@ -64,13 +69,18 @@
 #define SESH_AI_UI_BRIDGE_SERIALISATION_H
 
 #include <cstddef>
+#include <functional>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <utility>
 #include <vector>
 
+#include <entry/extension_settings.h>
 #include <transport/confirmation_coordinator.h>
+#include <transport/schema_validator.h>
 #include <transport/transport_client.h>
+#include <ui/sign_in_view.h>
 #include <ui/stream_presenter.h>
 #include <ui/ui_host.h>
 
@@ -151,9 +161,11 @@ namespace sesh_ai::ui {
 
 	// Builds one flat JSON object.
 	//
-	// Deliberately incapable of nesting. There is no operation that opens a child
-	// object, so the six payloads cannot grow a nested member without someone adding
-	// one here — and a nested member is a change to
+	// Deliberately incapable of general nesting. There is no operation that opens a child
+	// object; the one exception is `write_flat_string_object_array`, an array of
+	// string-only objects one level down, added for `settingProblems`. So a payload
+	// cannot grow a nested member without someone adding one here — and a nested member
+	// is a change to
 	// `bridge-messages/*.schema.json`, which is generated and digest-verified, so the
 	// conversation it forces is the right one.
 	//
@@ -208,6 +220,54 @@ namespace sesh_ai::ui {
 				}
 
 				document_.append(std::to_string(value));
+				first_element = false;
+			}
+
+			document_.push_back(']');
+		}
+
+		// One member of a flat string-valued object, as `write_flat_string_object_array`
+		// takes it.
+		using StringMember = std::pair<std::string_view, std::string_view>;
+
+		// An array of objects whose members are all strings: `settingProblems` in
+		// `sign-in-state.schema.json`, which is the one place a view model carries
+		// objects inside its object.
+		//
+		// One level and strings only, so this is still not a general way to nest. Each
+		// element is written with the same escaping as every other string, and its
+		// members are exactly the ones the caller lists, so an absent member is one the
+		// caller left out rather than one written empty.
+		void write_flat_string_object_array(
+			std::string_view field_name,
+			const std::vector<std::vector<StringMember>>& elements)
+		{
+			begin_field(field_name);
+			document_.push_back('[');
+
+			bool first_element = true;
+
+			for (const std::vector<StringMember>& members : elements) {
+				if (!first_element) {
+					document_.push_back(',');
+				}
+
+				document_.push_back('{');
+
+				bool first_member = true;
+
+				for (const StringMember& member : members) {
+					if (!first_member) {
+						document_.push_back(',');
+					}
+
+					document_.append(escape_json_string(member.first));
+					document_.push_back(':');
+					document_.append(escape_json_string(member.second));
+					first_member = false;
+				}
+
+				document_.push_back('}');
 				first_element = false;
 			}
 
@@ -441,6 +501,48 @@ namespace sesh_ai::ui {
 		return writer.finish();
 	}
 
+	// `bridge-messages/sign-in-state.schema.json`.
+	//
+	// Writes the view as it stands. `build_sign_in_view` is what makes the shape follow
+	// the state (a reason only in `failed`, problems only in `notConfigured`), and
+	// `validated_bridge_message_for` below is what refuses a view that does not.
+	//
+	// Every value written is either an enumeration's schema spelling, a constant from the
+	// failure reason table, or one of the six constant setting names, so nothing the
+	// Token Manager holds has a route into this payload (requirement 30.2).
+	inline std::string serialise_sign_in_view(const SignInView& view)
+	{
+		JsonObjectWriter writer;
+
+		writer.write_string("state", to_schema_string(view.state));
+
+		if (view.failure_reason.has_value()) {
+			writer.write_string("failureReason", view.failure_reason->text);
+		}
+
+		std::vector<std::vector<JsonObjectWriter::StringMember>> problems;
+
+		problems.reserve(view.setting_problems.size());
+
+		for (const entry::SettingProblem& problem : view.setting_problems) {
+			std::vector<JsonObjectWriter::StringMember> members;
+
+			members.emplace_back("kind", entry::setting_problem_kind_wire_name(problem.kind));
+
+			// The schema forbids `setting` on `malformedSettingsFile`, and the Extension
+			// Settings leaves the name empty there.
+			if (!problem.setting_name.empty()) {
+				members.emplace_back("setting", problem.setting_name);
+			}
+
+			problems.push_back(std::move(members));
+		}
+
+		writer.write_flat_string_object_array("settingProblems", problems);
+
+		return writer.finish();
+	}
+
 	// ---------------------------------------------------------------------------
 	// The messages
 	// ---------------------------------------------------------------------------
@@ -503,6 +605,77 @@ namespace sesh_ai::ui {
 		);
 	}
 
+	inline BridgeMessage bridge_message_for(const SignInView& view)
+	{
+		return bridge_message(
+			std::string{sign_in_state_bridge_message_name},
+			serialise_sign_in_view(view)
+		);
+	}
+
+	// ---------------------------------------------------------------------------
+	// Validated before it is sent
+	// ---------------------------------------------------------------------------
+
+	// Where a refused payload's log line goes. The composition root binds it to the
+	// extension log.
+	using BridgeLogLineWriter = std::function<void(std::string_view)>;
+
+	// The budget for the rendered validation errors in that line.
+	inline constexpr std::size_t maximum_refused_bridge_payload_errors_length = 1024;
+
+	// `view:sign_in_state`, checked against `sign-in-state.schema.json` first (design
+	// "The CEF bridge contract", requirement 30.1). A payload that fails is not sent: the
+	// answer is empty and one line naming the message, the schema, and the failures is
+	// written. Property 36 says this cannot happen for a view `build_sign_in_view` made,
+	// so the check is a guard against this file drifting from the schema.
+	//
+	// The validator takes the payload as JSON text, `PayloadSchemaValidator<std::string>`,
+	// so this header names no JSON library. The composition root's adapter parses the
+	// text and hands the document to `BundledSchemaValidator`. Text that does not parse
+	// is a failure there, which is the same refusal.
+	//
+	// The log line carries the schema's error messages and not the payload, though the
+	// payload holds nothing secret either.
+	inline std::optional<BridgeMessage> validated_bridge_message_for(
+		const SignInView& view,
+		transport::PayloadSchemaValidator<std::string>& validator,
+		const BridgeLogLineWriter& write_log_line)
+	{
+		BridgeMessage message = bridge_message_for(view);
+
+		const std::string_view schema_path = bridge_message_schema_path_for(message.message_name());
+
+		const transport::SchemaValidationOutcome outcome =
+			validator.validate_against(schema_path, message.payload().serialized_json());
+
+		if (outcome.valid) {
+			return message;
+		}
+
+		std::string line = "not sending ";
+
+		line.append(message.message_name());
+		line.append(": the payload failed ");
+		line.append(schema_path);
+
+		if (outcome.errors.empty()) {
+			line.append(" (the validator does not hold that schema)");
+		} else {
+			line.append(": ");
+			line.append(transport::render_validation_errors(
+				outcome.errors,
+				maximum_refused_bridge_payload_errors_length
+			));
+		}
+
+		if (write_log_line) {
+			write_log_line(line);
+		}
+
+		return std::nullopt;
+	}
+
 	// Every one of the six names a view model, and every one of the six resolves to a
 	// `bridge-messages/` schema. Both halves are asserted here rather than left to the
 	// serialisers: a payload published under a name the UI does not listen for is
@@ -513,7 +686,8 @@ namespace sesh_ai::ui {
 			&& is_view_model_bridge_message(agent_response_bridge_message_name)
 			&& is_view_model_bridge_message(stream_ingest_bridge_message_name)
 			&& is_view_model_bridge_message(stream_error_bridge_message_name)
-			&& is_view_model_bridge_message(connection_state_bridge_message_name),
+			&& is_view_model_bridge_message(connection_state_bridge_message_name)
+			&& is_view_model_bridge_message(sign_in_state_bridge_message_name),
 		"every serialised payload must be published under a view model name"
 	);
 
@@ -529,6 +703,8 @@ namespace sesh_ai::ui {
 			&& bridge_message_direction_for(stream_error_bridge_message_name)
 				== BridgeMessageDirection::to_javascript
 			&& bridge_message_direction_for(connection_state_bridge_message_name)
+				== BridgeMessageDirection::to_javascript
+			&& bridge_message_direction_for(sign_in_state_bridge_message_name)
 				== BridgeMessageDirection::to_javascript,
 		"a serialised view model travels to JavaScript and never the other way"
 	);

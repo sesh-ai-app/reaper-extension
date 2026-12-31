@@ -1,0 +1,54 @@
+/*
+ * The error banner, above the transcript. The palette has no red, and status is never
+ * color alone anyway (guide section 3): the heading says something went wrong, and the
+ * eggplant rule marks it as an interruption. The diagnostics are technical, so mono.
+ */
+
+.stream-error-banner {
+	display: flex;
+	flex-direction: column;
+	align-items: flex-start;
+	gap: 0.25rem;
+	max-height: 35vh;
+	padding: 0.5rem 0.75rem;
+	overflow-y: auto;
+	border: 1px solid var(--sesh-border);
+	border-left: 3px solid var(--sesh-eggplant);
+	border-radius: 6px;
+	background: var(--sesh-surface);
+}
+
+.stream-error-banner__heading {
+	font-weight: 600;
+}
+
+.stream-error-banner__diagnostics {
+	color: var(--sesh-text-muted);
+	font-size: 0.8125rem;
+}
+
+.stream-error-banner__diagnostics summary {
+	cursor: pointer;
+}
+
+.stream-error-banner__code,
+.stream-error-banner__envelope-type,
+.stream-error-banner__validation-errors {
+	font-family: var(--sesh-font-mono);
+	font-size: 0.75rem;
+}
+
+.stream-error-banner__validation-errors {
+	max-width: 100%;
+	padding: 0.375rem 0.5rem;
+	overflow-x: auto;
+	border: 1px solid var(--sesh-border);
+	border-radius: 4px;
+	background: var(--sesh-bg);
+}
+
+.stream-error-banner__dismiss {
+	min-height: 1.75rem;
+	margin-top: 0.125rem;
+	padding: 0.1875rem 0.75rem;
+}

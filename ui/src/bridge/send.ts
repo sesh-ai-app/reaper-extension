@@ -1,8 +1,8 @@
 /**
- * The send half of the bridge: the three outbound bridge messages the UI originates,
+ * The send half of the bridge: the four outbound bridge messages the UI originates,
  * serialized and handed to `seshAiBridgeSend`.
  *
- * Three names, two payload shapes, one schema each. The typed functions at the bottom are
+ * Four names, three payload shapes, one schema each. The typed functions at the bottom are
  * what callers should reach for — they make the two mistakes this payload set invites
  * unrepresentable rather than merely detectable:
  *
@@ -26,6 +26,7 @@ import {
 	confirmationApprovalBridgeMessageName,
 	confirmationRejectionBridgeMessageName,
 	isBridgeMessageFromJavaScript,
+	panelSignInBridgeMessageName,
 	producerPromptBridgeMessageName,
 	type BridgeMessageFromJavaScriptName,
 } from './contract';
@@ -53,7 +54,7 @@ export const maximumPromptTextLength = 8192;
 /** Everything the raw transport can answer, plus the refusals this layer adds. */
 export type BridgeSendDisposition = RawBridgeSendDisposition
 
-	/** Not one of the ten names in the contract. */
+	/** Not one of the twelve names in the contract. */
 	| 'unknown_message_name'
 
 	/** A real name, but one that only travels from C++ to JavaScript. */
@@ -73,6 +74,9 @@ export type BridgeSendDisposition = RawBridgeSendDisposition
 
 	/** No locale on a prompt. The schema requires one, and the server fragments nothing without it. */
 	| 'empty_locale'
+
+	/** A panel request carrying a property. `panel-sign-in.schema.json` accepts `{}` and nothing else. */
+	| 'unexpected_payload_property'
 
 	/** `JSON.stringify` could not produce a payload — a cycle, or a value that serialises to nothing. */
 	| 'not_serializable';
@@ -119,6 +123,21 @@ function refusalFor(
 	messageName: BridgeMessageFromJavaScriptName,
 	payload: BridgeMessagePayloadFromJavaScript[BridgeMessageFromJavaScriptName],
 ): BridgeSendOutcome | undefined {
+	if (messageName === panelSignInBridgeMessageName) {
+		// The C++ side validates against the schema and discards anything but `{}`
+		// (requirement 30.7), so a property here is a sign-in the producer asked for and
+		// the extension would ignore. Refusing it here says why.
+		if (typeof payload !== 'object' || payload === null || Object.keys(payload).length > 0) {
+			return {
+				messageName,
+				disposition: 'unexpected_payload_property',
+				reason: 'a panel sign-in request carries an empty object and nothing else',
+			};
+		}
+
+		return undefined;
+	}
+
 	if (messageName === producerPromptBridgeMessageName) {
 		const prompt = payload as ProducerPromptPayload;
 
@@ -211,7 +230,7 @@ export function sendBridgeMessage<Name extends BridgeMessageFromJavaScriptName>(
 		return report({
 			messageName,
 			disposition: 'unknown_message_name',
-			reason: 'not one of the ten names in the bridge contract',
+			reason: 'not one of the twelve names in the bridge contract',
 		});
 	}
 
@@ -282,4 +301,14 @@ export function sendConfirmationRejection(
 		{ requestId, decision: 'rejected' },
 		options,
 	);
+}
+
+/**
+ * The producer pressed the sign-in button (requirement 30.1). Sends `{}`, the one payload
+ * `panel-sign-in.schema.json` accepts. Whether a sign-in starts is the extension's
+ * decision, made from the sign-in state it holds (requirement 30.7), so this answers only
+ * whether the request was handed over.
+ */
+export function sendPanelSignIn(options?: BridgeSendOptions): BridgeSendOutcome {
+	return sendBridgeMessage(panelSignInBridgeMessageName, {}, options);
 }

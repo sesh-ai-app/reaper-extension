@@ -58,6 +58,11 @@ using sesh_ai::ui::BrowserHost;
 using sesh_ai::ui::DeferredBrowserHost;
 using sesh_ai::ui::DeferredConnectionStatePresenter;
 using sesh_ai::ui::LocalAssetUrl;
+using sesh_ai::ui::PendingSignInNavigation;
+using sesh_ai::ui::SignInNavigationKind;
+using sesh_ai::ui::SignInSlot;
+using sesh_ai::ui::SignInView;
+using sesh_ai::ui::SignInViewState;
 using sesh_ai::ui::StreamPresenter;
 using sesh_ai::ui::UiHost;
 using sesh_ai::ui::UiStatePublicationReport;
@@ -423,6 +428,148 @@ TEST_CASE("the connection state presenter defers the publish to the tick", "[bri
 	}
 }
 
+namespace {
+
+	SignInView sign_in_view_in(SignInViewState state)
+	{
+		SignInView view;
+		view.state = state;
+
+		return view;
+	}
+
+}
+
+TEST_CASE("the Sign-in slot keeps the latest view state and the latest navigation", "[bridge][sign_in_slot]")
+{
+	SECTION("each write asks for a publish")
+	{
+		std::size_t publication_requests = 0;
+		SignInSlot slot{[&publication_requests] {
+			++publication_requests;
+		}};
+
+		slot.write_view(sign_in_view_in(SignInViewState::awaiting_sign_in));
+		slot.write_navigation_to_sign_in_page("https://login.example.com/oauth2/authorize?state=first");
+		slot.write_return_to_application();
+
+		REQUIRE(publication_requests == 3);
+		REQUIRE(slot.written_view_count() == 1);
+		REQUIRE(slot.written_navigation_count() == 2);
+	}
+
+	SECTION("a later view state replaces an earlier one, and taking it empties the slot")
+	{
+		SignInSlot slot;
+
+		slot.write_view(sign_in_view_in(SignInViewState::awaiting_sign_in));
+		slot.write_view(sign_in_view_in(SignInViewState::exchanging_code));
+		slot.write_view(sign_in_view_in(SignInViewState::signed_in));
+
+		const std::optional<SignInView> taken = slot.take_pending_view();
+
+		REQUIRE(taken.has_value());
+		REQUIRE(taken->state == SignInViewState::signed_in);
+		REQUIRE_FALSE(slot.has_pending_view());
+		REQUIRE_FALSE(slot.take_pending_view().has_value());
+	}
+
+	SECTION("a later navigation replaces an earlier one, and taking it empties the slot")
+	{
+		SignInSlot slot;
+
+		slot.write_navigation_to_sign_in_page("https://login.example.com/oauth2/authorize?state=first");
+		slot.write_navigation_to_sign_in_page("https://login.example.com/oauth2/authorize?state=second");
+
+		const std::optional<PendingSignInNavigation> taken = slot.take_pending_navigation();
+
+		REQUIRE(taken.has_value());
+		REQUIRE(taken->kind == SignInNavigationKind::navigate_to_sign_in_page);
+		REQUIRE(taken->sign_in_page_url.reveal() == "https://login.example.com/oauth2/authorize?state=second");
+		REQUIRE_FALSE(slot.has_pending_navigation());
+		REQUIRE_FALSE(slot.take_pending_navigation().has_value());
+	}
+
+	SECTION("a dismissal after a presentation leaves the panel on the application")
+	{
+		// What the Login Page Presenter relies on for `dismiss_authorization_page`.
+		SignInSlot slot;
+
+		slot.write_navigation_to_sign_in_page("https://login.example.com/oauth2/authorize?state=first");
+		slot.write_return_to_application();
+		slot.write_return_to_application();
+
+		const std::optional<PendingSignInNavigation> taken = slot.take_pending_navigation();
+
+		REQUIRE(taken.has_value());
+		REQUIRE(taken->kind == SignInNavigationKind::return_to_application);
+		REQUIRE(taken->sign_in_page_url.empty());
+	}
+
+	SECTION("the view state and the navigation are independent")
+	{
+		SignInSlot slot;
+
+		slot.write_view(sign_in_view_in(SignInViewState::awaiting_sign_in));
+		slot.write_navigation_to_sign_in_page("https://login.example.com/oauth2/authorize?state=first");
+
+		REQUIRE(slot.take_pending_navigation().has_value());
+		REQUIRE(slot.has_pending_view());
+
+		slot.write_return_to_application();
+
+		const std::optional<SignInView> view = slot.take_pending_view();
+
+		REQUIRE(view.has_value());
+		REQUIRE(view->state == SignInViewState::awaiting_sign_in);
+		REQUIRE(slot.has_pending_navigation());
+	}
+
+	SECTION("values written on another thread are taken on this one")
+	{
+		SignInSlot slot;
+
+		// `static` for the reason given in the connection status test above.
+		static constexpr std::size_t write_count = 200;
+
+		std::thread network_thread{[&slot] {
+			for (std::size_t write = 0; write < write_count; ++write) {
+				slot.write_view(sign_in_view_in(SignInViewState::refreshing));
+				slot.write_navigation_to_sign_in_page("https://login.example.com/oauth2/authorize");
+			}
+
+			slot.write_return_to_application();
+			slot.write_view(sign_in_view_in(SignInViewState::signed_in));
+		}};
+
+		std::optional<SignInView> last_view;
+		std::optional<PendingSignInNavigation> last_navigation;
+
+		while (!last_view.has_value() || last_view->state != SignInViewState::signed_in) {
+			if (std::optional<SignInView> taken = slot.take_pending_view()) {
+				last_view = std::move(taken);
+			}
+
+			if (std::optional<PendingSignInNavigation> taken = slot.take_pending_navigation()) {
+				last_navigation = std::move(taken);
+			}
+		}
+
+		network_thread.join();
+
+		// The return was written before the final view state, so it is either already
+		// taken or still waiting.
+		if (std::optional<PendingSignInNavigation> taken = slot.take_pending_navigation()) {
+			last_navigation = std::move(taken);
+		}
+
+		REQUIRE(slot.written_view_count() == write_count + 1);
+		REQUIRE(slot.written_navigation_count() == write_count + 1);
+		REQUIRE(last_navigation.has_value());
+		REQUIRE(last_navigation->kind == SignInNavigationKind::return_to_application);
+	}
+}
+
 TEST_CASE("the publish step sends nothing when nothing changed", "[bridge][publisher]")
 {
 	OpenPanel panel;
@@ -657,6 +804,7 @@ TEST_CASE("the deferred browser host refuses until a browser is bound", "[bridge
 		sesh_ai::entry::ShutdownSequence sequence;
 
 		REQUIRE(sequence.record(sesh_ai::entry::ShutdownStep::unregister_timer));
+		REQUIRE(sequence.record(sesh_ai::entry::ShutdownStep::stop_network_worker));
 		REQUIRE(sequence.record(sesh_ai::entry::ShutdownStep::destroy_queues));
 
 		REQUIRE(ui_host.shut_down(sequence).cef_shut_down);

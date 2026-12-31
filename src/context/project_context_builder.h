@@ -21,7 +21,8 @@
 // below names all fourteen so that the rule is code a test can check rather than a
 // paragraph a reader has to remember.
 //
-// What is in it: project globals, per-track `guid`/`index`/`name`/`role`,
+// What is in it: project globals, the host platform (fixed at compile time, so the
+// agent names the producer's own undo shortcut), per-track `guid`/`index`/`name`/`role`,
 // `selectedTrackGuids`, the master track's `guid`/`name`/`role`, and counts for
 // markers, regions, and tempo map entries. `index` is there because the schema
 // requires it and because a producer looking at REAPER's track numbers deserves the
@@ -241,8 +242,9 @@ namespace sesh_ai::context
 	// the always-present set rather than the whole vocabulary. Listed so the suite can
 	// assert the serialised object writes these and nothing beyond the conditional
 	// pair.
-	inline constexpr std::array<std::string_view, 15> snapshot_property_names{
+	inline constexpr std::array<std::string_view, 16> snapshot_property_names{
 		"projectName",
+		"platform",
 		"tempo",
 		"timeSignature",
 		"sampleRate",
@@ -402,6 +404,37 @@ namespace sesh_ai::context
 
 		return PlayState::stopped;
 	}
+
+	// ---------------------------------------------------------------------------
+	// Host platform
+	//
+	// The operating system the producer's REAPER runs on, carried so the agent names
+	// the undo shortcut the producer actually has — Cmd+Z on macOS, Ctrl+Z elsewhere.
+	// Fixed at compile time rather than read from REAPER: each extension binary is
+	// built for exactly one platform, so there is nothing to ask and no read that can
+	// fail. `build_host_platform` is the one place the preprocessor decides it.
+	// ---------------------------------------------------------------------------
+
+	// The schema's `platform` enum, spelled as the schema spells it. Strings rather
+	// than an enum class because the obvious enumerator name for the third value,
+	// `linux`, is a predefined macro wherever GNU extensions are on.
+	inline constexpr std::array<std::string_view, 3> schema_host_platforms{
+		"macos",
+		"windows",
+		"linux"
+	};
+
+	// The platform this binary was compiled for. A build for anything else fails here
+	// rather than shipping a snapshot that names the wrong shortcut.
+#if defined(__APPLE__)
+	inline constexpr std::string_view build_host_platform{"macos"};
+#elif defined(_WIN32)
+	inline constexpr std::string_view build_host_platform{"windows"};
+#elif defined(__linux__)
+	inline constexpr std::string_view build_host_platform{"linux"};
+#else
+#error "Unsupported platform: project-context.schema.json's platform enum has no value for this build target"
+#endif
 
 	// ---------------------------------------------------------------------------
 	// Bounds enforcement
@@ -746,6 +779,10 @@ namespace sesh_ai::context
 	{
 		std::string project_name;
 
+		// One of `schema_host_platforms`. Always the build's own — see
+		// `build_host_platform` — and set by the builder rather than read.
+		std::string_view platform = build_host_platform;
+
 		double tempo = 120.0;
 		SnapshotTimeSignature time_signature{};
 		int sample_rate = 48000;
@@ -889,6 +926,7 @@ namespace sesh_ai::context
 
 		snapshot.project_name =
 			sesh_ai::transport::truncate_to_length(globals.project_name, maximum_name_length);
+		snapshot.platform = build_host_platform;
 
 		snapshot.tempo = bounded_tempo(globals.tempo);
 		snapshot.time_signature.numerator =
@@ -1134,6 +1172,7 @@ namespace sesh_ai::context
 		JsonType document = JsonType::object();
 
 		document[std::string{"projectName"}] = snapshot.project_name;
+		document[std::string{"platform"}] = std::string{snapshot.platform};
 		document[std::string{"tempo"}] = snapshot.tempo;
 
 		JsonType time_signature = JsonType::object();

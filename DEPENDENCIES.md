@@ -284,7 +284,9 @@ including `emit`. No patch is needed for this. Three things to respect:
 `cmake/patches/socket-io-client-verify-peer.patch` is applied to the fetched
 archive by the `PATCH_COMMAND` on its `FetchContent_Declare` (decision D7 in the
 monorepo design). It is written against the pinned commit and has to be re-checked
-whenever the pin moves. It changes three files:
+whenever the pin moves. It makes two changes. The certificate change is described
+here; the timer change, in `src/sio_socket.cpp`, under "The connection timer" below.
+The certificate change touches three files:
 
 - **`src/sio_client.h`** gains two `sio::client_options` fields:
   `load_tls_trust_roots`, called with each new `SSL_CTX`, and
@@ -351,6 +353,56 @@ failed at the WebSocket upgrade, as a site that is not a Socket.IO server should
 with the trust-root hook adding nothing it was refused with "unable to get local
 issuer certificate". The Windows and Linux branches are compiled by CI and have not
 been run against a live server.
+
+### The connection timer
+
+The same patch file carries a second change, to `src/sio_socket.cpp`, because a
+namespace socket's timer could outlive the connection it was for. At the pin:
+
+- `socket::impl::send_connect` (lines 287-296) starts a 20 second
+  `m_connection_timer` when it sends the CONNECT packet carrying the `auth`. Only
+  `on_connected` (316-322), on the server's CONNECT answer, and `on_close` cancel it.
+  A CONNECT_ERROR reaches `on_socketio_error` (490-493), which calls the error
+  listener and leaves the timer running.
+- `socket::impl::close` (298-314) on a connected socket sends DISCONNECT and reuses
+  the same member as a 3 second timer that calls `on_close`. Only the server's
+  DISCONNECT ends that wait early.
+- `socket::impl::on_disconnect` (370-381), which the client calls on every socket
+  when the transport closes or fails, cancels neither.
+
+A pending timer keeps the library's io loop running after the transport has closed,
+and `client_impl::connect` joins that loop's thread when the client is closing or
+closed (`src/internal/sio_client_impl.cpp:90-104`). So after a refused handshake,
+the Transport Client's retry (requirement 3.6) blocked the Network Worker until
+about 20 seconds after the refused CONNECT, and closing a connected socket held the
+next connect, and the destructor's `sync_close`, for 3 seconds.
+
+The patch adds two hunks:
+
+- **`on_socketio_error`** cancels and drops the CONNECT timer when the socket is not
+  connected, because a CONNECT_ERROR is the server's answer to the CONNECT, as a
+  CONNECT is in `on_connected`.
+- **`on_disconnect`** cancels and drops whichever timer is pending. With the
+  transport gone, no CONNECT answer can arrive and no DISCONNECT is worth waiting
+  for. The close timer's handler is bound without the error code, so cancelling it
+  runs `on_close` straight away, which is what its expiry would have done 3 seconds
+  later. The CONNECT timer's handler, `timeout_connection`, returns on the error.
+
+A socket whose CONNECT gets no answer at all, with the transport still open, still
+times out after 20 seconds as upstream intends. The timer has no other users.
+
+It is in the same file rather than a second patch because the applier keeps one
+pristine copy per file and one command per fetch, and a single patch keeps one
+digest, one atomic check of every hunk before any file is written, and one thing to
+re-check when the pin moves. The file name still says what the first change does.
+
+What the extension does on top of this, for requirement 17.6: after
+`expired_token`, `SocketIoConnection::open` is usually called while the old
+transport is still open, and the library's `connect` does nothing then. `open` posts
+the close to the io thread, waits for it to run, and then calls `connect`, which
+joins the closing loop and starts the new attempt
+(`src/transport/socket_io_attempt_start.h`). It cannot close and connect from the
+io thread, because `connect` would join that thread from itself.
 
 ### The supply-chain position
 
@@ -588,6 +640,25 @@ signed. The mapping and the Chromium sources it was checked against are in
 `SESH_AI_CEF_KEPT_LOCALES` in `CMakeLists.txt`. Bumping the CEF pin means
 checking those names again; a name the distribution lacks stops the build.
 
+### No process sandbox
+
+The extension runs CEF with `no_sandbox` on every platform. Chromium's sandbox
+assumes it owns the host process and its bundle or install directory, and inside
+REAPER it owns neither: on macOS a sandboxed helper may only read REAPER.app and
+cannot load the framework from `UserPlugins`, on Windows the sandbox has to be
+set up in REAPER's own entry point, and on Linux it needs a root-owned setuid
+`chrome-sandbox` beside REAPER's executable. `process_sandbox_enabled` in
+`src/ui/ui_host.h` has the details.
+
+The build follows from that. On macOS and Linux `CMakeLists.txt` sets CEF's
+`USE_SANDBOX` option off before `find_package(CEF)`, and stops if it is on,
+because the helper would otherwise enter the sandbox before loading the
+framework. Passing `-DUSE_SANDBOX=ON` there has no effect. Windows keeps CEF's
+default, which there links no sandbox library and only selects the API version.
+CEF's Linux `chrome-sandbox` is not copied beside the binary and does not ship.
+The macOS framework still carries `Libraries/libcef_sandbox.dylib`, as CEF
+distributes it; nothing loads it.
+
 ## What ships, and its notices
 
 `cmake --install build --prefix <dir>` produces the tree a producer unpacks into
@@ -608,7 +679,7 @@ notices travel in `sesh_ai_licenses/`, never loose beside the binary:
 | `sesh_ai_licenses/websocketpp/COPYING` | websocketpp, and the base64, SHA-1, MD5 and UTF-8 validation code it carries | BSD-3 and those notices; compiled into the Socket.IO client |
 | `sesh_ai_licenses/asio/LICENSE_1_0.txt`, `sesh_ai_licenses/asio/COPYING` | asio | BSL-1.0, which asks for nothing in object code; shipped anyway so every linked library is listed |
 | `sesh_ai_licenses/rapidjson/license.txt` | rapidjson | MIT; compiled into the Socket.IO client |
-| `sesh_ai_licenses/ui/third-party-licenses.md` | the npm packages in the chat panel's bundle: React, i18next, react-markdown and what they pull in | MIT and ISC; compiled into the minified script, which keeps none of their notices |
+| `sesh_ai_licenses/ui/third-party-licenses.md` | the npm packages in the chat panel's bundle: React, i18next, react-markdown and what they pull in; and the Inter and IBM Plex Mono fonts, from `@fontsource/inter` and `@fontsource/ibm-plex-mono` | MIT and ISC for the code, compiled into the minified script, which keeps none of their notices; SIL OFL 1.1 for the fonts, whose woff2 files ship in `sesh_ai_ui/assets/` and which the OFL requires to travel with its copyright notice and licence |
 
 The Socket.IO client's four notices are read from the fetched archives, so each
 is the text at the commit linked.
@@ -623,10 +694,26 @@ The UI's notices are written by `npm run build`, through Vite's `build.license`
 option, to `ui/dist/third-party-licenses.md`: each package's name, version,
 SPDX identifier and the text of its `LICENSE`. Vite lists the packages Rollup
 put in the bundle, so the dev dependencies (Vite, Vitest, ESLint, TypeScript)
-and what tree-shaking removed are not in it; that is 57 packages today, out of
-94 non-dev entries in `ui/package-lock.json`. The rest are type-only packages
+and what tree-shaking removed are not in it; that is 60 packages today, out of
+96 non-dev entries in `ui/package-lock.json`. The rest are type-only packages
 and modules no bundled code reaches, such as `debug`, which `micromark` imports
-only in its development build. The install puts the file in
+only in its development build.
+
+The two font packages are listed the same way. `ui/src/styles/fonts.ts` imports
+their per-subset `@font-face` stylesheets (Inter 400, 500 and 600; IBM Plex Mono
+400 and 500; each in `latin` and `latin-ext`), so the stylesheets are modules in
+the bundle and Vite credits the packages, with the OFL text from each package's
+`LICENSE`. The woff2 files they reference are emitted into `ui/dist/assets/` and
+load from there; nothing is fetched from a font service.
+`ui/src/build-output.test.ts` checks that, and that both OFL texts are in the
+notices file.
+
+The waveform symbol in the panel's header, `ui/src/assets/sesh-ai-waveform.svg`,
+is the project's own mark, an unmodified copy of `branding/sesh-ai-waveform.svg`
+in the Sesh AI monorepo, which holds the master. The build inlines it into the
+script. It is not a third-party asset and needs no notice.
+
+The install puts `third-party-licenses.md` in
 `sesh_ai_licenses/ui/` and leaves it out of `sesh_ai_ui/`, and a `ui/dist`
 without it stops the install, as a missing `index.html` does.
 

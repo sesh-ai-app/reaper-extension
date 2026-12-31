@@ -65,6 +65,7 @@ using sesh_ai::context::all_play_states;
 using sesh_ai::context::all_structural_roles;
 using sesh_ai::context::bounded_tempo;
 using sesh_ai::context::bounded_timeline_seconds;
+using sesh_ai::context::build_host_platform;
 using sesh_ai::context::build_project_context_snapshot;
 using sesh_ai::context::converted_track_levels;
 using sesh_ai::context::describe_project_context_snapshot;
@@ -84,6 +85,7 @@ using sesh_ai::context::minimum_timeline_seconds;
 using sesh_ai::context::nearest_representable_time_signature_denominator;
 using sesh_ai::context::play_state_from_reaper_play_state;
 using sesh_ai::context::representable_time_signature_denominators;
+using sesh_ai::context::schema_host_platforms;
 using sesh_ai::context::serialize_project_context;
 using sesh_ai::context::snapshot_master_track_property;
 using sesh_ai::context::snapshot_master_track_property_names;
@@ -182,6 +184,7 @@ TEST_CASE("the snapshot carries everything requirement 6.1 lists", "[context][sn
 	SECTION("project globals")
 	{
 		REQUIRE(document.at("projectName").string_value() == "Midnight Sessions");
+		REQUIRE(document.at("platform").string_value() == std::string{build_host_platform});
 		REQUIRE(document.at("tempo").number_value() == 92.5);
 		REQUIRE(document.at("timeSignature").at("numerator").integer_value() == 7);
 		REQUIRE(document.at("timeSignature").at("denominator").integer_value() == 8);
@@ -337,7 +340,7 @@ TEST_CASE("the snapshot omits every field requirement 6.2 excludes", "[context][
 		REQUIRE(document.contains("regionCount"));
 	}
 
-	SECTION("the top-level key set is the fifteen always-present properties plus masterTrack")
+	SECTION("the top-level key set is the sixteen always-present properties plus masterTrack")
 	{
 		std::vector<std::string_view> expected{
 			snapshot_property_names.begin(),
@@ -579,6 +582,45 @@ TEST_CASE("every number the snapshot emits is inside the schema's range", "[cont
 		REQUIRE(document.at("loopEnd").is_number());
 		REQUIRE(document.at("loopEnabled").is_boolean());
 		REQUIRE(document.at("playState").is_string());
+	}
+}
+
+TEST_CASE("the snapshot names the platform this binary was built for", "[context][snapshot]")
+{
+	// The agent reads this to name the producer's undo shortcut, so it has to be the
+	// build's own platform and one of the schema's enum values.
+	SECTION("the build platform is one the schema accepts")
+	{
+		REQUIRE(
+			std::find(schema_host_platforms.begin(), schema_host_platforms.end(), build_host_platform)
+				!= schema_host_platforms.end()
+		);
+	}
+
+	SECTION("it matches the compiler's own target")
+	{
+#if defined(__APPLE__)
+		REQUIRE(build_host_platform == "macos");
+#elif defined(_WIN32)
+		REQUIRE(build_host_platform == "windows");
+#else
+		REQUIRE(build_host_platform == "linux");
+#endif
+	}
+
+	SECTION("every snapshot carries it, whatever the reading held")
+	{
+		ProjectContextReading reading = plain_reading();
+		reading.readable = false;
+		reading.tracks_in_project_order.clear();
+
+		REQUIRE(build_project_context_snapshot(reading).platform == build_host_platform);
+		REQUIRE(serialize_reading(reading).at("platform").string_value() == std::string{build_host_platform});
+	}
+
+	SECTION("and it is serialised as a string")
+	{
+		REQUIRE(serialize_reading(plain_reading()).at("platform").is_string());
 	}
 }
 

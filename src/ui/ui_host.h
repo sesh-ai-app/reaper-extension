@@ -47,12 +47,14 @@
 // a different toolchain and the two never meet, so a name that drifts is not a build
 // failure on either side. It is a panel that quietly stops showing one thing.
 //
-// So the ten names, their direction, and the schema each payload is described by are
+// So the twelve names, their direction, and the schema each payload is described by are
 // declared once, below, and `ui/` reads them from the generated bundle rather than
-// spelling its own. The split between the four protocol payloads carried verbatim and
-// the six view models is design.md's "The CEF bridge contract"; the short version is
-// that a view model carries fields the C++ side derived and no protocol schema has, so
-// forwarding a payload instead would mean re-deriving them in TypeScript.
+// spelling its own. The split between the four protocol payloads carried verbatim, the
+// seven view models, and the one panel request is design.md's "The CEF bridge
+// contract"; the short version is that a view model carries fields the C++ side derived
+// and no protocol schema has, so forwarding a payload instead would mean re-deriving
+// them in TypeScript, and a panel request asks the extension itself for something and
+// never reaches the server.
 //
 // They live in this header rather than beside `javascript_bridge_receive_function()` in
 // `ui/cef_browser_host.h`, which is where they were first proposed, for the reason that
@@ -93,15 +95,16 @@
 // ---------------------------------------------------------------------------
 // Teardown order is load-bearing, and this component owns one step of it
 //
-// Requirement 1.2 and task 17.1 fix the order: unregister the timer, destroy the
-// queues, shut down CEF, close the Socket.IO connection, exit. Out of order, REAPER
-// crashes on quit, which producers report as Sesh losing their session.
+// Requirement 1.2 fixes the order, as task 45.1 revised it: unregister the timer, stop
+// the Network Worker, destroy the queues and the dispatcher, shut down CEF, exit. Out of
+// order, REAPER crashes on quit, which producers report as Sesh losing their session.
 //
-// CEF third is not arbitrary. Shutting it down while the timer is still registered
+// CEF fourth is not arbitrary. Shutting it down while the timer is still registered
 // leaves a tick that can publish into a browser that is going away; shutting it down
-// while the queues still hold envelopes leaves work whose only destination is gone. And
-// it has to happen before the process exits on all three platforms, because CEF's
-// helper processes outlive an abrupt exit.
+// while the Network Worker runs leaves a token exchange waiting on a CEF callback that
+// will never come; shutting it down while the queues still hold envelopes leaves work
+// whose only destination is gone. And it has to happen before the process exits on all
+// three platforms, because CEF's helper processes outlive an abrupt exit.
 //
 // `ShutdownSequence` makes that order a value rather than a comment. `UiHost::shut_down`
 // claims its step from the sequence *before* it touches CEF, and refuses when the step
@@ -112,23 +115,24 @@
 // to refuse on it. It now lives in `entry/shutdown_sequence.h`, with the plugin entry
 // that drives it end to end — the move this comment used to describe as pending. It was
 // a rename: `sesh_ai::ui::ShutdownSequence` still names the same type, and this
-// component still owns exactly the third step.
+// component still owns exactly the CEF step, now the fourth.
 //
 // ---------------------------------------------------------------------------
 // The platform-specific work is configuration, so it is data
 //
-// Requirement 15.7's three concerns — helper process signing on macOS, loader placement
-// on Windows, process sandboxing on Linux — are packaging and launch arrangements, not
-// logic. `CefPlatformConfiguration` states them per platform so that they are at least
-// assertable and so that the packaging work (task 21.x) reads them from one place
-// instead of rediscovering them.
+// Requirement 15.7's concerns — helper process signing on macOS, loader placement on
+// Windows, and whether CEF's process sandbox runs — are packaging and launch
+// arrangements, not logic. `CefPlatformConfiguration` states them per platform so that
+// they are at least assertable and so that the packaging work (task 21.x) reads them
+// from one place instead of rediscovering them. The sandbox is off on every platform;
+// `CefPlatformConfiguration::process_sandbox_enabled` says why.
 //
 // What genuinely cannot be verified here, and is named so it is not mistaken for
 // covered: that the helper bundles are signed with entitlements CEF accepts, that
 // `libcef.dll` is found by the Windows loader from REAPER's `UserPlugins` directory,
-// that `chrome-sandbox` has its setuid bit on a real install, and that
-// `CefShutdown` returns cleanly. All four need a CEF distribution and a running REAPER.
-// They are manual test sessions, as design.md's "Not coverable this way" section says.
+// and that `CefShutdown` returns cleanly. All three need a CEF distribution and a
+// running REAPER. They are manual test sessions, as design.md's "Not coverable this
+// way" section says.
 
 #ifndef SESH_AI_UI_UI_HOST_H
 #define SESH_AI_UI_UI_HOST_H
@@ -272,7 +276,7 @@ namespace sesh_ai::ui {
 	// The bridge message names (design "The CEF bridge contract")
 	// ---------------------------------------------------------------------------
 	//
-	// Ten names, declared once, because the two halves of the bridge are written in
+	// Twelve names, declared once, because the two halves of the bridge are written in
 	// different languages and compiled by different toolchains. Nothing links them: a
 	// C++ side publishing `view:connection_status` to a TypeScript side listening for
 	// `view:connection_state` produces no error anywhere — the panel simply never
@@ -280,7 +284,7 @@ namespace sesh_ai::ui {
 	// why. So the names are data here, and `ui/dist` reads them from the generated
 	// bundle rather than spelling its own.
 	//
-	// The set is split by what the payload is, and the two halves are governed
+	// The set is split by what the payload is, and the three parts are governed
 	// differently:
 	//
 	//   - **Protocol payloads, verbatim.** The name *is* the envelope type and the
@@ -288,14 +292,20 @@ namespace sesh_ai::ui {
 	//     the ReaScript download routed straight through (requirement 5.7), and the
 	//     three outbound types the UI originates.
 	//   - **View models.** Already decoded by the C++ side, carrying fields no
-	//     protocol schema has, and described by `bridge-messages/*.schema.json`. Six
+	//     protocol schema has, and described by `bridge-messages/*.schema.json`. Seven
 	//     of them.
+	//   - **Panel requests.** The panel asking the extension itself to do something,
+	//     with nothing about it going to the server. Described by
+	//     `bridge-messages/*.schema.json` like a view model, but travelling the other
+	//     way. One of them: `panel:sign_in` (requirement 30.4, ADR 0022's 2026-12-26
+	//     amendment).
 	//
-	// The `view:` namespace is not one of the seven `envelope.schema.json` enumerates,
-	// and that is load-bearing rather than decorative: a view model name can never be
-	// mistaken for an envelope type, and a view model accidentally pushed onto the
-	// outbound queue is refused by the envelope schema rather than sent to a server
-	// with no handler for it. The static assertions below hold both halves to that.
+	// Neither the `view:` namespace nor the `panel:` namespace is one of the seven
+	// `envelope.schema.json` enumerates, and that is load-bearing rather than
+	// decorative: neither kind of name can be mistaken for an envelope type, and one
+	// accidentally pushed onto the outbound queue is refused by the envelope schema
+	// rather than sent to a server with no handler for it. The static assertions below
+	// hold all three parts to that.
 
 	// Every field crossing this bridge is camelCase, matching the protocol schemas.
 	// C++ members stay snake_case and the serialiser translates — so
@@ -307,6 +317,9 @@ namespace sesh_ai::ui {
 
 	// The namespace every view model name carries.
 	inline constexpr std::string_view view_bridge_message_namespace{"view:"};
+
+	// The namespace every panel request name carries.
+	inline constexpr std::string_view panel_bridge_message_namespace{"panel:"};
 
 	// ---- Protocol payloads, verbatim -----------------------------------------
 
@@ -356,6 +369,21 @@ namespace sesh_ai::ui {
 		"view:connection_state"
 	};
 
+	// The Token Manager's state, as a view model (requirements 30.1, 30.3, 30.6). Kept
+	// apart from `view:connection_state` because the two are independent: a producer
+	// can be signed in and disconnected. Carries no token, expiry, verifier,
+	// authorization code, or authorization URL, and `sign-in-state.schema.json` says so
+	// with `additionalProperties: false` (requirement 30.2).
+	inline constexpr std::string_view sign_in_state_bridge_message_name{"view:sign_in_state"};
+
+	// ---- Panel requests -------------------------------------------------------
+
+	// The producer pressed the sign-in button (requirements 30.1, 30.4). The payload is
+	// `{}`, because the UI Host refuses an empty payload and there is nothing to say,
+	// and `panel-sign-in.schema.json` refuses anything else. Whether it starts a sign-in
+	// depends on the sign-in state, and that gate is the main thread's (requirement 30.7).
+	inline constexpr std::string_view panel_sign_in_bridge_message_name{"panel:sign_in"};
+
 	// ---- The sets, by direction ----------------------------------------------
 
 	enum class BridgeMessageDirection {
@@ -368,24 +396,26 @@ namespace sesh_ai::ui {
 		from_javascript
 	};
 
-	inline constexpr std::array<std::string_view, 7> bridge_messages_to_javascript{
+	inline constexpr std::array<std::string_view, 8> bridge_messages_to_javascript{
 		script_download_bridge_message_name,
 		pending_confirmation_bridge_message_name,
 		confirmation_resolution_bridge_message_name,
 		agent_response_bridge_message_name,
 		stream_ingest_bridge_message_name,
 		stream_error_bridge_message_name,
-		connection_state_bridge_message_name
+		connection_state_bridge_message_name,
+		sign_in_state_bridge_message_name
 	};
 
-	inline constexpr std::array<std::string_view, 3> bridge_messages_from_javascript{
+	inline constexpr std::array<std::string_view, 4> bridge_messages_from_javascript{
 		producer_prompt_bridge_message_name,
 		confirmation_approval_bridge_message_name,
-		confirmation_rejection_bridge_message_name
+		confirmation_rejection_bridge_message_name,
+		panel_sign_in_bridge_message_name
 	};
 
 	// Both halves, for a test or a UI that wants to enumerate the contract.
-	inline constexpr std::array<std::string_view, 10> all_bridge_message_names{
+	inline constexpr std::array<std::string_view, 12> all_bridge_message_names{
 		script_download_bridge_message_name,
 		producer_prompt_bridge_message_name,
 		confirmation_approval_bridge_message_name,
@@ -395,18 +425,29 @@ namespace sesh_ai::ui {
 		agent_response_bridge_message_name,
 		stream_ingest_bridge_message_name,
 		stream_error_bridge_message_name,
-		connection_state_bridge_message_name
+		connection_state_bridge_message_name,
+		sign_in_state_bridge_message_name,
+		panel_sign_in_bridge_message_name
 	};
 
 	// ---- Classification -------------------------------------------------------
 
 	// True when the name carries the `view:` namespace, which is exactly the view
-	// model half of the set.
+	// model part of the set.
 	constexpr bool is_view_model_bridge_message(std::string_view message_name)
 	{
 		return message_name.size() > view_bridge_message_namespace.size()
 			&& message_name.substr(0, view_bridge_message_namespace.size())
 				== view_bridge_message_namespace;
+	}
+
+	// True when the name carries the `panel:` namespace, which is exactly the panel
+	// request part of the set.
+	constexpr bool is_panel_request_bridge_message(std::string_view message_name)
+	{
+		return message_name.size() > panel_bridge_message_namespace.size()
+			&& message_name.substr(0, panel_bridge_message_namespace.size())
+				== panel_bridge_message_namespace;
 	}
 
 	// Which direction a name travels. Empty for a name that is not in the set at all —
@@ -483,6 +524,14 @@ namespace sesh_ai::ui {
 			return "bridge-messages/connection-state.schema.json";
 		}
 
+		if (message_name == sign_in_state_bridge_message_name) {
+			return "bridge-messages/sign-in-state.schema.json";
+		}
+
+		if (message_name == panel_sign_in_bridge_message_name) {
+			return "bridge-messages/panel-sign-in.schema.json";
+		}
+
 		return std::string_view{};
 	}
 
@@ -539,8 +588,22 @@ namespace sesh_ai::ui {
 			&& !detail::names_an_envelope_namespace(agent_response_bridge_message_name)
 			&& !detail::names_an_envelope_namespace(stream_ingest_bridge_message_name)
 			&& !detail::names_an_envelope_namespace(stream_error_bridge_message_name)
-			&& !detail::names_an_envelope_namespace(connection_state_bridge_message_name),
+			&& !detail::names_an_envelope_namespace(connection_state_bridge_message_name)
+			&& !detail::names_an_envelope_namespace(sign_in_state_bridge_message_name),
 		"a view model bridge message must not name an envelope namespace"
+	);
+
+	// The same for the panel request, which matters more here than for a view model:
+	// `panel:sign_in` travels from JavaScript, the direction the verbatim protocol
+	// payloads travel on their way onto the outbound queue. If it were ever pushed there
+	// by mistake, `envelope.schema.json` refuses its type and the Envelope Codec sends
+	// nothing (requirement 30.4). Reusing a protocol namespace such as `request:` would
+	// have made the same mistake a valid envelope. The namespace itself is asserted as
+	// well as the name, so a second panel request cannot pick a namespace that is one.
+	static_assert(
+		!detail::names_an_envelope_namespace("panel:any_request")
+			&& !detail::names_an_envelope_namespace(panel_sign_in_bridge_message_name),
+		"a panel request bridge message must not name an envelope namespace"
 	);
 
 	// And the verbatim half is the other way round: each one is a real envelope type,
@@ -1198,11 +1261,54 @@ namespace sesh_ai::ui {
 		// `browser_subprocess_path` is always set, and the name is never empty.
 		std::string subprocess_executable_name;
 
-		// macOS and Linux sandbox the renderer; Windows cannot from here. The Windows
-		// sandbox has to be initialized in the host executable's entry point, which
-		// belongs to REAPER — so the honest value is false rather than a setting that
-		// looks enabled and is not.
+		// False on every platform, and `CefPanelBrowserHost::initialize_cef` passes it to
+		// CEF as `no_sandbox`. A field rather than a constant so the decision is asserted
+		// beside the other platform facts, and so turning it back on for one platform is
+		// a visible change that the suite and the helper build both notice.
+		//
+		// Chromium's process sandbox assumes it owns the host process and the bundle or
+		// install directory that process came from. Inside REAPER it owns neither: the
+		// host is REAPER's executable, and the extension's files are in REAPER's
+		// `UserPlugins` directory.
+		//
+		//   - macOS: a sandboxed helper is only allowed to read the host's main bundle,
+		//     which is REAPER.app, so it cannot load the CEF framework from `UserPlugins`
+		//     and the renderer never starts. Confirmed in Chromium 154's sandbox source
+		//     and with a scratch host that kept the CEF files outside its own bundle.
+		//   - Windows: the sandbox has to be set up in the host executable's entry point,
+		//     which is REAPER's.
+		//   - Linux: where unprivileged user namespaces are unavailable, Chromium needs
+		//     `chrome-sandbox` owned by root with the setuid bit, next to the host
+		//     executable. An extension unpacked into a producer's `UserPlugins` can
+		//     arrange neither, so the build no longer ships it.
+		//
+		// What constrains the renderer instead is what the browser is given to load and
+		// the request handler in `ui/cef_browser_host.cpp`. The UI Host only ever points
+		// the browser at the extension's own `file://` page and the Cognito managed login
+		// page. The handler keeps the `file://` page off the network, keeps a remote page
+		// off local files and off plain `http`, and stops the sign-in redirect URI
+		// (`evaluate_resource_request` above, `ui/request_policy.h`). It does not limit
+		// which `https` hosts a remote page may load from or navigate to. The helper is
+		// built without CEF's sandbox support on macOS and Linux to match (`USE_SANDBOX`
+		// in `CMakeLists.txt`).
 		bool process_sandbox_enabled = false;
+
+		// Chromium switches added to the browser process's command line, without the
+		// leading `--`. `CefPanelBrowserHost` appends each in
+		// `CefApp::OnBeforeCommandLineProcessing` for the browser process (an empty
+		// process type; include/cef_app.h at the pin), which runs before CEF and
+		// Chromium read the command line. It is the mechanism CEF's own cefclient uses
+		// for this switch (`ClientAppBrowser::OnBeforeCommandLineProcessing` in
+		// tests/shared/browser/client_app_browser.cc). The browser process is REAPER's.
+		//
+		// macOS: `use-mock-keychain`. Chromium's OSCrypt reads its "Chromium Safe
+		// Storage" key from the login keychain in the browser process, and the keychain
+		// asks the producer whether REAPER may read it: a prompt naming REAPER, for a
+		// key the extension never needs. The profile is in memory (`cache_path` in
+		// `ui/cef_browser_host.h`), so nothing is ever encrypted to disk with it. The
+		// mock keychain answers with a fixed in-process key and never touches the real
+		// one.
+		std::vector<std::string> browser_process_switches;
 
 		// macOS. The helper processes are separate `.app` bundles beside the extension
 		// binary, and each one carries its own code signature. There is no outer bundle
@@ -1238,12 +1344,6 @@ namespace sesh_ai::ui {
 		// `entry/cef_framework_location.h` resolves it.
 		bool loader_must_sit_beside_extension_binary = false;
 		std::string loader_file_name;
-
-		// Linux. The sandbox is entered through a setuid helper binary. Without it CEF
-		// either refuses to start the renderer or runs it unsandboxed, and the second
-		// is worse than the first because it is silent.
-		bool process_sandbox_requires_setuid_helper = false;
-		std::string sandbox_helper_file_name;
 	};
 
 	inline CefPlatformConfiguration cef_platform_configuration_for(HostPlatform platform)
@@ -1265,23 +1365,22 @@ namespace sesh_ai::ui {
 			configuration.main_bundle_name = "Sesh AI Helper.app";
 			configuration.subprocess_executable_name =
 				"Sesh AI Helper.app/Contents/MacOS/Sesh AI Helper";
-			configuration.process_sandbox_enabled = true;
+			configuration.browser_process_switches = {"use-mock-keychain"};
 			break;
 
 		case HostPlatform::windows:
 			configuration.loader_must_sit_beside_extension_binary = true;
 			configuration.loader_file_name = "libcef.dll";
 			configuration.subprocess_executable_name = "sesh_ai_cef_helper.exe";
-			configuration.process_sandbox_enabled = false;
 			break;
 
 		case HostPlatform::linux:
-			configuration.process_sandbox_requires_setuid_helper = true;
-			configuration.sandbox_helper_file_name = "chrome-sandbox";
 			configuration.subprocess_executable_name = "sesh_ai_cef_helper";
-			configuration.process_sandbox_enabled = true;
 			break;
 		}
+
+		// The same on all three; the field's comment says why.
+		configuration.process_sandbox_enabled = false;
 
 		return configuration;
 	}
@@ -1328,7 +1427,7 @@ namespace sesh_ai::ui {
 		virtual void close_browser() = 0;
 
 		// Completes CEF's shutdown. Must happen before the process exits, and after the
-		// timer and the queues are gone. See ShutdownSequence.
+		// timer, the Network Worker, and the queues are gone. See ShutdownSequence.
 		virtual void shut_down_cef() = 0;
 	};
 
@@ -1505,6 +1604,7 @@ namespace sesh_ai::ui {
 			}
 
 			browser_created_ = true;
+			application_entry_point_ = application_entry_point;
 			loaded_page_url_ = application_entry_point.value();
 			showing_sign_in_page_ = false;
 
@@ -1713,6 +1813,13 @@ namespace sesh_ai::ui {
 		bool cef_shut_down() const noexcept { return cef_shut_down_; }
 		bool showing_sign_in_page() const noexcept { return showing_sign_in_page_; }
 		const std::string& loaded_page_url() const noexcept { return loaded_page_url_; }
+
+		// The page `create_browser` loaded, which is where `return_to_application` goes
+		// back to. Empty until a browser was created. Kept here so the main thread's
+		// sign-in wiring (`ui/main_thread_sign_in.h`) returns to the same page without
+		// building the URL a second time.
+		const LocalAssetUrl& application_entry_point() const noexcept { return application_entry_point_; }
+
 		std::size_t published_message_count() const noexcept { return published_message_count_; }
 		std::size_t received_message_count() const noexcept { return received_message_count_; }
 
@@ -1729,6 +1836,7 @@ namespace sesh_ai::ui {
 		bool browser_created_ = false;
 		bool cef_shut_down_ = false;
 		bool showing_sign_in_page_ = false;
+		LocalAssetUrl application_entry_point_;
 		std::string loaded_page_url_;
 		std::size_t published_message_count_ = 0;
 		std::size_t received_message_count_ = 0;

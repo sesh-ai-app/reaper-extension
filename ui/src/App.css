@@ -1,0 +1,122 @@
+/*
+ * The panel's frame: a compact header, the transcript, and the prompt box pinned to the
+ * bottom. Sized for REAPER's bottom docker (full width, about 320 px tall) and for a
+ * narrow side docker (about 280 px wide); `App.tsx` says why each piece sits where it does.
+ *
+ * Only the transcript scrolls. The header and the prompt box are `flex: none`, and the
+ * surfaces that can grow past a short dock (the error banner, the ReaCast details, the
+ * confirmation prompt and the "not configured" list) cap their own height and scroll
+ * inside it, so the prompt box is never pushed off the bottom of the panel.
+ */
+
+.application {
+	container-type: inline-size;
+	display: flex;
+	flex-direction: column;
+	height: 100%;
+	min-height: 0;
+	background: var(--sesh-bg);
+}
+
+.application__header {
+	display: flex;
+	flex: none;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 0.375rem 1rem;
+	padding: 0.4375rem 0.75rem;
+	border-bottom: 1px solid var(--sesh-border);
+}
+
+.application__brand {
+	display: flex;
+	flex: 0 1 auto;
+	align-items: center;
+	gap: 0.5rem;
+	min-width: 0;
+}
+
+.application__symbol {
+	flex: none;
+	width: 1.25rem;
+	height: 1.25rem;
+}
+
+/* Guide section 5: "Sesh AI" in IBM Plex Mono, green on dark, restrained weight. */
+.application__wordmark {
+	color: var(--sesh-green);
+	font-family: var(--sesh-font-mono);
+	font-size: 0.9375rem;
+	font-weight: 500;
+	line-height: 1.2;
+	letter-spacing: 0.01em;
+	white-space: nowrap;
+}
+
+.application__tagline {
+	min-width: 0;
+	overflow: hidden;
+	color: var(--sesh-text-muted);
+	font-size: 0.8125rem;
+	white-space: nowrap;
+	text-overflow: ellipsis;
+}
+
+.application__status {
+	display: flex;
+	flex: 1 1 auto;
+	flex-wrap: wrap;
+	align-items: center;
+	justify-content: flex-end;
+	gap: 0.25rem 1rem;
+	min-width: 0;
+}
+
+/* The "not configured" list is the one header item that needs the whole width. */
+.application__status:has(.sign-in-panel--notConfigured) {
+	flex-basis: 100%;
+}
+
+.application__transcript {
+	display: flex;
+	flex: 1 1 0;
+	flex-direction: column;
+	gap: 0.75rem;
+	min-height: 0;
+	padding: 0.75rem;
+	overflow-y: auto;
+	overscroll-behavior: contain;
+}
+
+/*
+ * Surfaces between the header and the transcript, or between it and the prompt box. Each
+ * caps its own height and scrolls inside itself; they also shrink, so in a dock shorter
+ * than their caps allow for they give up the difference rather than push the prompt box
+ * off the bottom. The transcript's basis is zero, so it has nothing to give up, and the
+ * header and the prompt box do not shrink: the space comes from these surfaces alone.
+ */
+.application > .stream-error-banner,
+.application > .stream-ingest-details,
+.application > .confirmation-prompt,
+.application > .confirmation-resolution-notice {
+	flex: 0 1 auto;
+	min-height: 0;
+	margin: 0.5rem 0.75rem 0;
+}
+
+.application > .confirmation-prompt,
+.application > .confirmation-resolution-notice {
+	margin-bottom: 0.5rem;
+}
+
+/* A side docker: the status readouts take their own row under the name. */
+@container (max-width: 30rem) {
+	.application__tagline {
+		display: none;
+	}
+
+	.application__status {
+		flex-basis: 100%;
+		justify-content: flex-start;
+	}
+}

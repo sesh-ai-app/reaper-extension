@@ -1,0 +1,142 @@
+{
+	"$schema": "http://json-schema.org/draft-07/schema#",
+	"$id": "https://schemas.sesh-ai.app/bridge-messages/sign-in-state.schema.json",
+	"title": "Sign-in State View",
+	"description": "Payload of the view:sign_in_state bridge message: the Token Manager's state as a view model, serialized across the CEF bridge so the panel can show whether the producer is signed in, offer the sign-in button, or list why the extension is not configured (Requirements 30.1, 30.3, 30.6). Kept separate from view:connection_state because the two are independent: a producer can be signed in and disconnected, or connected while a refresh is in flight. Sent from the main-thread tick with the latest state the Sign-in slot holds (Requirement 30.5).",
+	"type": "object",
+	"properties": {
+		"state": {
+			"type": "string",
+			"description": "Exactly one of the seven states per message. Six are the Token Manager's own. notConfigured is the Extension Settings' finding and takes precedence: while any setting problem is reported the view state is notConfigured whatever the Token Manager holds, since nothing can start a sign-in (Requirement 28.5). The UI branches on this field: the sign-in button for signedOut and failed, a signed-in status for signedIn and refreshing, a sign-in-in-progress status for awaitingSignIn and exchangingCode, and the not-configured list for notConfigured.",
+			"enum": [
+				"signedOut",
+				"awaitingSignIn",
+				"exchangingCode",
+				"signedIn",
+				"refreshing",
+				"failed",
+				"notConfigured"
+			]
+		},
+		"failureReason": {
+			"type": "string",
+			"description": "Why the last sign-in or refresh failed, safe to display. Present in the failed state and in no other. Taken from the Token Manager's fixed table of producer-safe reasons, so the length limit and the absence of any credential hold by construction rather than by inspecting strings (Requirement 30.2). English: the C++ has no translation catalogue.",
+			"minLength": 1,
+			"maxLength": 200
+		},
+		"settingProblems": {
+			"type": "array",
+			"description": "Every problem the Extension Settings reported at load, one per missing or invalid setting (Requirement 28.3) plus at most one for a malformed Settings_File (Requirement 28.4), so at most seven. Non-empty in the notConfigured state and empty in every other. Required even when empty, so the UI never has to tell an absent list from an empty one.",
+			"maxItems": 7,
+			"items": {
+				"type": "object",
+				"description": "One setting problem. Carries no free text and no setting value: the UI turns kind and setting into a sentence through react-i18next, so an entry cannot carry anything it was not meant to.",
+				"properties": {
+					"kind": {
+						"type": "string",
+						"description": "missing means the setting resolved to empty. invalid means it failed its rule in Requirement 28.8. malformedSettingsFile means the Settings_File exists but is not a JSON object of string values, and names no setting because it is about the file.",
+						"enum": [
+							"missing",
+							"invalid",
+							"malformedSettingsFile"
+						]
+					},
+					"setting": {
+						"type": "string",
+						"description": "The setting the problem is about, one of the six Requirement 28.1 names. Required for missing and invalid, forbidden for malformedSettingsFile.",
+						"enum": [
+							"SESH_AI_SERVER_HOST",
+							"SESH_AI_COGNITO_AUTHORIZATION_ENDPOINT",
+							"SESH_AI_COGNITO_TOKEN_ENDPOINT",
+							"SESH_AI_COGNITO_CLIENT_ID",
+							"SESH_AI_COGNITO_REDIRECT_URI",
+							"SESH_AI_COGNITO_SCOPES"
+						]
+					}
+				},
+				"required": [
+					"kind"
+				],
+				"additionalProperties": false,
+				"if": {
+					"properties": {
+						"kind": {
+							"const": "malformedSettingsFile"
+						}
+					},
+					"required": [
+						"kind"
+					]
+				},
+				"then": {
+					"properties": {
+						"setting": false
+					}
+				},
+				"else": {
+					"required": [
+						"setting"
+					]
+				}
+			}
+		}
+	},
+	"required": [
+		"state",
+		"settingProblems"
+	],
+	"additionalProperties": false,
+	"if": {
+		"properties": {
+			"state": {
+				"not": {
+					"const": "failed"
+				}
+			}
+		},
+		"required": [
+			"state"
+		]
+	},
+	"then": {
+		"properties": {
+			"failureReason": false
+		}
+	},
+	"else": {
+		"required": [
+			"failureReason"
+		]
+	},
+	"allOf": [
+		{
+			"if": {
+				"properties": {
+					"state": {
+						"const": "notConfigured"
+					}
+				},
+				"required": [
+					"state"
+				]
+			},
+			"then": {
+				"properties": {
+					"settingProblems": {
+						"type": "array",
+						"minItems": 1
+					}
+				}
+			},
+			"else": {
+				"properties": {
+					"settingProblems": {
+						"type": "array",
+						"maxItems": 0
+					}
+				}
+			}
+		}
+	],
+	"$comment": "There is no field here for an access token, ID token, refresh token, PKCE code verifier, authorization code, authorization URL, or token expiry, and additionalProperties false at both levels is what keeps it that way (Requirement 30.2). The CEF renderer is a separate process running agent-authored markdown, and token material stays in the Network Worker's memory (Requirement 26.1). Same assertion as connection-state.schema.json makes, one view model over. The failureReason conditional tests for a state other than failed, so the conditional required lands in else. Ajv's strictRequired, which the schema test suite runs, refuses a required in then that names a property only the parent declares. confirm-resolved.schema.json is written the same way."
+}

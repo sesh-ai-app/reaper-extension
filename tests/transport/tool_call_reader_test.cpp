@@ -73,6 +73,16 @@ namespace {
 		return selector;
 	}
 
+	// A `request:<tool_name>` payload as messages/tool-call-request.schema.json has it.
+	Json tool_call_payload(std::string_view tool_name, Json parameters)
+	{
+		Json payload = Json::object();
+		payload["toolName"] = std::string{tool_name};
+		payload["parameters"] = std::move(parameters);
+
+		return payload;
+	}
+
 	// One envelope and the call read out of it, kept together.
 	//
 	// Together because `tool_call::validated_input` points into the envelope — the
@@ -82,11 +92,14 @@ namespace {
 	// back out of the scope that owns the envelope.
 	class ReadCall {
 	public:
-		ReadCall(std::string_view tool_name, Json payload)
+		// `parameters` is the tool's input. It is wrapped the way the Tool Relay wraps it,
+		// `{ toolName, parameters }`, so every case below is about a call the server
+		// could actually send.
+		ReadCall(std::string_view tool_name, Json parameters)
 		{
 			envelope_.type = "request:" + std::string{tool_name};
 			envelope_.request_id = "req-7";
-			envelope_.payload = std::move(payload);
+			envelope_.payload = tool_call_payload(tool_name, std::move(parameters));
 
 			outcome_ = read_tool_call_reporting<StubInboundEnvelope, Json>(tool_name, envelope_);
 		}
@@ -284,6 +297,36 @@ TEST_CASE("a name pattern selector is carried as a pattern for the Object Resolv
 	CHECK(selector_pattern(outcome.call.track_selectors[0]) == "drum bus");
 }
 
+TEST_CASE("the two track state tools carry name patterns to the Object Resolver too")
+{
+	// Like every other track-addressing tool: the payload reads, and each pattern is a
+	// selector in its own position for target resolution.
+	Json listing = Json::object();
+	listing["tracks"] = Json::array({guid_selector(1), name_pattern_selector("drum bus")});
+
+	const ReadCall listed_reading{"list_tracks", listing};
+	const ToolCallReadOutcome<Json>& listed = listed_reading.outcome();
+
+	REQUIRE(listed.payload_was_readable());
+	REQUIRE(listed.call.track_selectors.size() == 2);
+	CHECK(selector_guid(listed.call.track_selectors[0]) == guid_of(1));
+	CHECK(selector_pattern(listed.call.track_selectors[1]) == "drum bus");
+
+	Json change = Json::object();
+	change["track"] = name_pattern_selector("lead vox");
+	change["muted"] = true;
+
+	Json state = Json::object();
+	state["changes"] = Json::array({change});
+
+	const ReadCall state_reading{"set_track_state", state};
+	const ToolCallReadOutcome<Json>& changed = state_reading.outcome();
+
+	REQUIRE(changed.payload_was_readable());
+	REQUIRE(changed.call.track_selectors.size() == 1);
+	CHECK(selector_pattern(changed.call.track_selectors[0]) == "lead vox");
+}
+
 TEST_CASE("a selector carrying neither a guid nor a name pattern makes the call unreadable")
 {
 	Json payload = Json::object();
@@ -396,6 +439,7 @@ TEST_CASE("the codec's own entry point returns just the call")
 	StubInboundEnvelope envelope;
 	envelope.type = "request:get_project_summary";
 	envelope.request_id = "req-9";
+	envelope.payload = tool_call_payload("get_project_summary", Json::object());
 
 	const sesh_ai::daw::tool_call<Json> call =
 		sesh_ai::transport::read_tool_call<StubInboundEnvelope, Json>(
@@ -404,7 +448,75 @@ TEST_CASE("the codec's own entry point returns just the call")
 
 	CHECK(call.tool_name == "get_project_summary");
 	CHECK(call.request_id == "req-9");
-	CHECK(call.validated_input == &envelope.payload);
+	CHECK(call.validated_input == &envelope.payload.at("parameters"));
+}
+
+TEST_CASE("the tool's input is read from parameters, never from the payload root")
+{
+	// The 2026-12-31 regression, as the extension received it: the server nests the
+	// input under `parameters`, and a reader looking at the root found `toolName` and
+	// `parameters` — neither of them a create_track field — and failed every call with
+	// "it carried no readable input object".
+	SECTION("a wrapped call reads the wrapped fields")
+	{
+		Json parameters = Json::object();
+		parameters["name"] = "Lead Vox";
+		parameters["afterTrack"] = guid_selector(1);
+
+		const ReadCall outcome_reading{"create_track", parameters};
+		const ToolCallReadOutcome<Json>& outcome = outcome_reading.outcome();
+
+		REQUIRE(outcome.payload_was_readable());
+		REQUIRE(outcome.call.validated_input == &outcome_reading.envelope().payload.at("parameters"));
+		CHECK(outcome.call.validated_input->at("name") == "Lead Vox");
+		REQUIRE(outcome.call.track_selectors.size() == 1);
+		CHECK(selector_guid(outcome.call.track_selectors[0]) == guid_of(1));
+	}
+
+	SECTION("tool fields at the payload root, with no parameters, are not a call")
+	{
+		StubInboundEnvelope envelope;
+		envelope.type = "request:create_track";
+		envelope.request_id = "req-7";
+		envelope.payload = Json::object();
+		envelope.payload["name"] = "Lead Vox";
+
+		const ToolCallReadOutcome<Json> outcome =
+			read_tool_call_reporting<StubInboundEnvelope, Json>("create_track", envelope);
+
+		CHECK_FALSE(outcome.payload_was_readable());
+		CHECK(outcome.call.validated_input == nullptr);
+		CHECK(outcome.payload_problem.find("parameters") != std::string::npos);
+	}
+
+	SECTION("parameters that are not an object are not a call")
+	{
+		StubInboundEnvelope envelope;
+		envelope.type = "request:list_tracks";
+		envelope.payload = Json::object();
+		envelope.payload["toolName"] = "list_tracks";
+		envelope.payload["parameters"] = Json::array();
+
+		const ToolCallReadOutcome<Json> outcome =
+			read_tool_call_reporting<StubInboundEnvelope, Json>("list_tracks", envelope);
+
+		CHECK_FALSE(outcome.payload_was_readable());
+		CHECK(outcome.call.validated_input == nullptr);
+	}
+
+	SECTION("a toolName that disagrees with the envelope type is not believed")
+	{
+		StubInboundEnvelope envelope;
+		envelope.type = "request:delete_track";
+		envelope.payload = tool_call_payload("list_tracks", Json::object());
+
+		const ToolCallReadOutcome<Json> outcome =
+			read_tool_call_reporting<StubInboundEnvelope, Json>("delete_track", envelope);
+
+		CHECK_FALSE(outcome.payload_was_readable());
+		CHECK(outcome.call.validated_input == nullptr);
+		CHECK(outcome.payload_problem.find("list_tracks") != std::string::npos);
+	}
 }
 
 #else

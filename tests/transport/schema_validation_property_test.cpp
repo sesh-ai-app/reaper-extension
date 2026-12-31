@@ -73,6 +73,7 @@
 
 #include <catch2/catch_test_macros.hpp>
 
+#include <context/project_context_builder.h>
 #include <transport/envelope_codec.h>
 #include <transport/queue_pair.h>
 #include <transport/schema_validator.h>
@@ -93,6 +94,8 @@
 	// rather than linked. See the file comment for why this is an include and not a
 	// line in tests/CMakeLists.txt.
 	#include <transport/schema_validator.cpp>
+
+	#include "../context/project_context_test_doubles.h"
 #endif
 
 using sesh_ai::transport::ConcurrentQueue;
@@ -1162,7 +1165,15 @@ namespace {
 
 		nlohmann::json snapshot = nlohmann::json::object();
 
-		snapshot["projectName"] = generate_name(bytes);
+		static const std::vector<std::string> platforms{"macos", "windows", "linux"};
+
+		const std::string project_name = generate_name(bytes);
+
+		snapshot["projectName"] = project_name;
+
+		// Chosen from the name rather than drawn from the byte stream, so the coverage
+		// guards below — measured against that stream — stay where they were measured.
+		snapshot["platform"] = platforms[project_name.size() % platforms.size()];
 		snapshot["tempo"] = generate_number(bytes, 1.0, 960.0);
 		snapshot["sampleRate"] = generate_integer(bytes, 8000, 768000);
 
@@ -1266,6 +1277,7 @@ namespace {
 	{
 		return nlohmann::json{
 			{"projectName", "Untitled"},
+			{"platform", "macos"},
 			{"tempo", 120.0},
 			{"timeSignature", {{"numerator", 4}, {"denominator", 4}}},
 			{"sampleRate", 48000},
@@ -1296,7 +1308,7 @@ TEST_CASE("the vendored bundle compiles, and every selectable schema is in it", 
 	}
 
 	// Loading is the precondition for Properties 12 and 13 and a claim in its own
-	// right: all 65 files parse and compile as draft-07 schemas, and none of the 309
+	// right: all 67 files parse and compile as draft-07 schemas, and none of the 309
 	// references in them points outside its own file — which is what makes the
 	// per-file loader in `schema_validator.cpp` correct.
 	const SchemaBundleLoadOutcome& load_outcome = bundle_fixture().load_outcome;
@@ -1442,6 +1454,29 @@ TEST_CASE("Property 12: a project context snapshot validates against the vendore
 #endif
 }
 
+TEST_CASE("the Project Context Builder's own snapshot, platform included, validates against the vendored schema",
+	"[schemas][validator][context]")
+{
+#if !SESH_AI_TESTS_HAVE_REAL_SCHEMA_VALIDATION
+	SKIP("nlohmann/json and nlohmann/json-schema-validator are not available to this build");
+#else
+	using sesh_ai::context::build_project_context_snapshot;
+	using sesh_ai::context::serialize_project_context;
+	using sesh_ai::transport::project_context_schema_path;
+
+	// The generator above is assembled to the schema; this is the builder's real
+	// output, so a required field the builder forgot to write fails here.
+	const nlohmann::json snapshot =
+		serialize_project_context<nlohmann::json>(build_project_context_snapshot(sesh_ai_tests::plain_reading()));
+
+	REQUIRE(snapshot.at("platform") == std::string{sesh_ai::context::build_host_platform});
+
+	const SchemaValidationOutcome outcome = validate(project_context_schema_path, snapshot);
+	INFO(describe(outcome));
+	CHECK(outcome.valid);
+#endif
+}
+
 TEST_CASE("Property 12: a snapshot that is wrong in one way is refused, not waved through",
 	"[schemas][validator][property][context]")
 {
@@ -1510,6 +1545,16 @@ TEST_CASE("Property 12: a snapshot that is wrong in one way is refused, not wave
 		nlohmann::json snapshot = minimal_snapshot();
 		snapshot["playState"] = "fast_forward";
 		controls.push_back({"the transport is in a state the enum does not have", std::move(snapshot)});
+	}
+	{
+		nlohmann::json snapshot = minimal_snapshot();
+		snapshot.erase("platform");
+		controls.push_back({"the snapshot does not say which platform it came from", std::move(snapshot)});
+	}
+	{
+		nlohmann::json snapshot = minimal_snapshot();
+		snapshot["platform"] = "darwin";
+		controls.push_back({"the platform is not one the enum has", std::move(snapshot)});
 	}
 
 	{
@@ -1581,7 +1626,7 @@ TEST_CASE("Property 12: a snapshot that is wrong in one way is refused, not wave
 		controls.push_back({"a send names no far end", std::move(snapshot)});
 	}
 
-	REQUIRE(controls.size() == 20);
+	REQUIRE(controls.size() == 22);
 
 	// The base the controls are derived from is itself valid, which is what makes each
 	// of them differ from a valid payload in exactly one way.

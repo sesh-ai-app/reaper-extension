@@ -18,10 +18,13 @@
 
 #include <entry/panel_browser_creator.h>
 
+#include <entry/reaper_panel_window.h>
 #include <ui/cef_browser_host.h>
+#include <ui/cef_remote_debugging.h>
 #include <ui/deferred_browser_host.h>
 #include <ui/ui_host.h>
 
+#include <cstdlib>
 #include <memory>
 #include <string>
 #include <utility>
@@ -80,6 +83,7 @@ namespace sesh_ai::entry {
 			&deferred_browser_host,
 			state = installation.state,
 			runtime_layout = settings.runtime_layout,
+			sign_in_hooks = settings.sign_in_hooks,
 			application_entry_point_url = application_entry_point.url
 		](void* parent_window_handle) -> bool {
 			if (parent_window_handle == nullptr) {
@@ -88,18 +92,66 @@ namespace sesh_ai::entry {
 				return false;
 			}
 
+			// The developer switch for DevTools, read from the environment only and off
+			// when unset (`ui/cef_remote_debugging.h`). Its notice is logged with CEF's
+			// own initialization notice, as a warning, every launch it is on.
+			const ui::CefRemoteDebuggingChoice remote_debugging = ui::choose_cef_remote_debugging(
+				std::getenv(std::string{ui::cef_remote_debugging_port_variable}.c_str())
+			);
+
+			ui::CefRuntimeLayout layout = runtime_layout;
+			layout.remote_debugging_port = remote_debugging.port;
+
 			auto host = std::make_unique<ui::CefPanelBrowserHost>(
 				parent_window_handle,
-				runtime_layout
+				std::move(layout)
 			);
+
+			// Created filling the panel (`ui/panel_browser_layout.h`). The reader runs in
+			// `create_browser`, on this thread.
+			host->set_panel_client_area_reader([parent_window_handle] {
+				return measure_panel_window_client_area(parent_window_handle);
+			});
+
+			// Sign-in (task 44.1). The redirect URI and the presence observer are read on
+			// CEF's threads without a lock, so the host refuses them after
+			// `CefInitialize`, and they are set here, before it. An empty URI intercepts
+			// nothing.
+			host->set_sign_in_redirect_uri(sign_in_hooks.sign_in_redirect_uri);
+
+			if (sign_in_hooks.observe_browser_presence) {
+				host->set_browser_presence_observer(sign_in_hooks.observe_browser_presence);
+			}
+
+			if (sign_in_hooks.post_intercepted_redirect) {
+				host->set_intercepted_redirect_handler(sign_in_hooks.post_intercepted_redirect);
+			}
 
 			// `CefInitialize` is process-wide and cannot be undone, so it happens before
 			// anything is bound and a failure leaves the deferred host unbound rather
 			// than bound to a host that never came up.
-			if (!host->initialize_cef()) {
+			const bool cef_initialized = host->initialize_cef();
+
+			state->initialization_notice = host->initialization_notice();
+
+			if (!remote_debugging.notice.empty()) {
+				if (!state->initialization_notice.empty()) {
+					state->initialization_notice.append("; ");
+				}
+
+				state->initialization_notice.append(remote_debugging.notice);
+			}
+
+			if (!cef_initialized) {
 				state->last_failure_reason = cef_initialization_failure_reason(*host);
 
 				return false;
+			}
+
+			// The CEF Token Endpoint can post its request to CEF's UI thread from here on.
+			// CEF stays initialized until teardown, so nothing undoes this before then.
+			if (sign_in_hooks.note_cef_initialized) {
+				sign_in_hooks.note_cef_initialized();
 			}
 
 			// Messages from JavaScript go to `UiHost::receive_from_javascript`, which is
@@ -134,8 +186,44 @@ namespace sesh_ai::entry {
 			// The tick calls this. It is what drains messages from JavaScript onto
 			// REAPER's main thread, and on macOS and Linux what runs CEF's loop. Set
 			// before the browser is created so the first tick after it pumps.
-			state->pump_browser_message_loop = [cef_host] {
+			//
+			// After the pump, the "application page loaded" flag is read once, so a page
+			// that reloaded is sent the current sign-in state on the next publish step
+			// (requirement 30.5).
+			//
+			// On the first pump after the browser exists, its view is fitted to the panel
+			// once, because it arrives after the docker's last `WM_SIZE`.
+			//
+			// Then the browser's diagnostic lines are moved into the state for the plugin
+			// entry to log. The state is reached by raw pointer because it owns this
+			// callable: a `shared_ptr` capture would keep it alive forever.
+			PanelBrowserState* const state_for_pump = state.get();
+
+			state->pump_browser_message_loop = [
+				cef_host,
+				parent_window_handle,
+				state_for_pump,
+				note_application_page_loaded = sign_in_hooks.note_application_page_loaded
+			] {
 				cef_host->pump_message_loop();
+
+				if (cef_host->take_browser_created()) {
+					fit_panel_window_children_to_client_area(parent_window_handle);
+				}
+
+				if (cef_host->take_application_page_loaded() && note_application_page_loaded) {
+					note_application_page_loaded();
+				}
+
+				for (std::string& line : cef_host->take_diagnostic_lines()) {
+					state_for_pump->diagnostic_lines.push_back(std::move(line));
+				}
+			};
+
+			// Read by teardown step four after CEF shut down: whether this load's CEF data
+			// directory could be removed.
+			state->read_shutdown_notice = [cef_host] {
+				return cef_host->shutdown_notice();
 			};
 
 			const ui::CreateBrowserOutcome outcome =

@@ -24,6 +24,7 @@ import {
 	connectionStateBridgeMessageName,
 	pendingConfirmationBridgeMessageName,
 	scriptDownloadBridgeMessageName,
+	signInStateBridgeMessageName,
 	streamErrorBridgeMessageName,
 	streamIngestBridgeMessageName,
 } from '../bridge/contract';
@@ -37,6 +38,7 @@ import {
 import {
 	sendConfirmationApproval,
 	sendConfirmationRejection,
+	sendPanelSignIn,
 	sendProducerPrompt,
 	type BridgeSendOptions,
 	type BridgeSendOutcome,
@@ -87,6 +89,13 @@ export interface ConversationStateApi {
 
 	/** Clears the error banner. The presenter holds the error; this only stops showing it. */
 	dismissStreamError: () => void;
+
+	/**
+	 * Sends one `panel:sign_in` with `{}`. Changes no state here: whether a sign-in starts is
+	 * the extension's decision (requirement 30.7), and the next `view:sign_in_state` says
+	 * what it decided.
+	 */
+	requestSignIn: () => BridgeSendOutcome;
 }
 
 /** The locale a prompt carries when the caller passed none. English, matching `fallbackLocale`. */
@@ -143,6 +152,9 @@ export function useConversationState(
 			},
 			[connectionStateBridgeMessageName]: (view) => {
 				dispatch({ kind: 'connectionStatePublished', view });
+			},
+			[signInStateBridgeMessageName]: (view) => {
+				dispatch({ kind: 'signInStatePublished', view });
 			},
 			[streamErrorBridgeMessageName]: (view) => {
 				dispatch({ kind: 'streamErrorPublished', view });
@@ -233,11 +245,17 @@ export function useConversationState(
 		dispatch({ kind: 'streamErrorDismissed' });
 	}, []);
 
+	const requestSignIn = useCallback(
+		(): BridgeSendOutcome => sendPanelSignIn(sendOptions),
+		[sendOptions],
+	);
+
 	return {
 		state,
 		sendPrompt,
 		approveConfirmation,
 		rejectConfirmation,
 		dismissStreamError,
+		requestSignIn,
 	};
 }

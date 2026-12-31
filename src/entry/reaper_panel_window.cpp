@@ -39,19 +39,20 @@ namespace {
 
 	// Fits every child of the panel to its client area.
 	//
-	// The only child is CEF's browser window, created at a fixed size by
-	// `CefPanelBrowserHost::create_browser`. REAPER's docker resizes the panel, not what
-	// is inside it, so without this the browser stays at its creation size while the
-	// dock around it grows and shrinks.
+	// The only child is CEF's browser window or view. REAPER's docker resizes the panel,
+	// not what is inside it. `ui/panel_browser_layout.h` says why this runs on every
+	// `WM_SIZE` and once more after the browser is created, and why on macOS CEF's own
+	// autoresizing mask keeps the view filled between the two once it starts out filled.
 	//
 	// Every child rather than "the browser", because this file does not know which
 	// window CEF made and has no business asking: the dialog has no controls of its own,
 	// so anything inside it is the browser. On Windows that window belongs to CEF's UI
 	// thread, and `SetWindowPos` across threads is a sent message, which is supported.
-	// On macOS SWELL walks the panel's `NSView` subviews, which is where CEF puts its
-	// view. On Linux CEF's browser is an X11 window SWELL does not list as a child, so
-	// this finds nothing there — unverified on all three until the first run inside
-	// REAPER.
+	// On macOS SWELL's `GetWindow` walks the panel's `NSView` subviews, which is where
+	// CEF puts its `CefBrowserHostView`, and SWELL's `SetWindowPos` sets that view's frame
+	// (`WDL/swell/swell-wnd.mm`). On Linux CEF's browser is an X11 window SWELL does not
+	// list as a child, so this finds nothing there: the browser keeps its creation size,
+	// which is the panel's, and does not follow a later resize.
 	void fit_children_to_client_area(HWND window)
 	{
 		RECT client_area{};
@@ -134,6 +135,30 @@ namespace sesh_ai::entry {
 		platform.destroy_window = &destroy_panel_window;
 
 		return platform;
+	}
+
+	ui::BrowserViewSize measure_panel_window_client_area(void* window)
+	{
+		if (window == nullptr) {
+			return ui::BrowserViewSize{};
+		}
+
+		RECT client_area{};
+		GetClientRect(static_cast<HWND>(window), &client_area);
+
+		return ui::BrowserViewSize{
+			client_area.right - client_area.left,
+			client_area.bottom - client_area.top
+		};
+	}
+
+	void fit_panel_window_children_to_client_area(void* window)
+	{
+		if (window == nullptr) {
+			return;
+		}
+
+		fit_children_to_client_area(static_cast<HWND>(window));
 	}
 
 }

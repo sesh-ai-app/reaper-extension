@@ -14,14 +14,19 @@
 // alphabet: the encoding is the thing that guarantees the character set, and there is
 // no modulo bias to reason about because every byte of input is used whole.
 //
-// Encode only. Nothing in the authorization code flow decodes a base64url value: the
-// challenge is sent, the verifier is sent, and neither is ever read back.
+// Nothing in the authorization code flow decodes a base64url value: the challenge is
+// sent, the verifier is sent, and neither is ever read back. The one decoder below is
+// for reading the remembered email out of the ID token's payload
+// (`auth/id_token_email_claim.h`), which a JWT carries base64url-encoded without
+// padding (RFC 7515 section 2).
 
 #ifndef SESH_AI_AUTH_BASE64_URL_H
 #define SESH_AI_AUTH_BASE64_URL_H
 
 #include <cstddef>
+#include <optional>
 #include <string>
+#include <string_view>
 
 namespace sesh_ai::auth
 {
@@ -89,6 +94,81 @@ namespace sesh_ai::auth
 		}
 
 		return encoded;
+	}
+
+	// The reverse of `base64_url_encode`. Padding is tolerated at the end, because some
+	// encoders add it, and anything else outside the alphabet makes the whole value
+	// undecodable: empty, rather than bytes that silently lost a character. A length that
+	// leaves one character in the final group cannot come from any input and is refused
+	// the same way.
+	inline std::optional<std::string> base64_url_decode(std::string_view encoded)
+	{
+		while (!encoded.empty() && encoded.back() == '=')
+		{
+			encoded.remove_suffix(1);
+		}
+
+		if (encoded.size() % 4 == 1)
+		{
+			return std::nullopt;
+		}
+
+		const auto sextet_for = [](char character) -> int {
+			if (character >= 'A' && character <= 'Z')
+			{
+				return character - 'A';
+			}
+
+			if (character >= 'a' && character <= 'z')
+			{
+				return (character - 'a') + 26;
+			}
+
+			if (character >= '0' && character <= '9')
+			{
+				return (character - '0') + 52;
+			}
+
+			if (character == '-')
+			{
+				return 62;
+			}
+
+			if (character == '_')
+			{
+				return 63;
+			}
+
+			return -1;
+		};
+
+		std::string decoded;
+
+		decoded.reserve((encoded.size() * 3) / 4);
+
+		unsigned int accumulated = 0;
+		int accumulated_bit_count = 0;
+
+		for (const char character : encoded)
+		{
+			const int sextet = sextet_for(character);
+
+			if (sextet < 0)
+			{
+				return std::nullopt;
+			}
+
+			accumulated = (accumulated << 6) | static_cast<unsigned int>(sextet);
+			accumulated_bit_count += 6;
+
+			if (accumulated_bit_count >= 8)
+			{
+				accumulated_bit_count -= 8;
+				decoded.push_back(static_cast<char>((accumulated >> accumulated_bit_count) & 0xffu));
+			}
+		}
+
+		return decoded;
 	}
 }
 

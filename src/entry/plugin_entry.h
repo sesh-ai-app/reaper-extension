@@ -49,7 +49,7 @@
 //
 // The order is `ShutdownSequence`'s, and the reasoning for it is in
 // `entry/shutdown_sequence.h`. This component is what walks it: unregister the timer,
-// destroy the queues, shut down CEF, close the Socket.IO connection, exit.
+// stop the Network Worker, destroy the queues and the dispatcher, shut down CEF, exit.
 //
 // Three things about how `shut_down` walks it are deliberate.
 //
@@ -57,12 +57,13 @@
 // is called second. A violation is then caught while the thing it would have broken is
 // still intact — the same choice `UiHost::shut_down` makes, for the same reason.
 //
-// **Step three is claimed by the UI Host, not here.** `UiHost::shut_down` takes the
+// **Step four is claimed by the UI Host, not here.** `UiHost::shut_down` takes the
 // sequence and records `shut_down_cef` itself, because the refusal has to happen inside
 // the component that would otherwise touch CEF. So the CEF step is handed the sequence
 // rather than called behind it, and this component checks afterwards that the step was
 // actually claimed. A CEF step that neither shut CEF down nor advanced the sequence
-// stops the teardown rather than letting the socket close on top of a live browser.
+// stops the teardown rather than letting the registrations go and the panel window be
+// destroyed on top of a live browser.
 //
 // **A step whose component fails stops the sequence.** Not logged and continued: the
 // steps after it are ordered *against* the one that failed, and performing them anyway
@@ -71,33 +72,38 @@
 // REAPER.
 //
 // A step with nothing wired behind it is a different thing from a step that failed, and
-// is recorded as such. During the build-out the Socket.IO connection does not exist
-// yet; "there is no socket to close" must advance the sequence, while "the socket
-// refused to close" must not.
+// is recorded as such. Until the Network Worker is constructed at load, "there is no
+// worker to stop" must advance the sequence, while "the worker refused to stop" must
+// not.
 //
 // ---------------------------------------------------------------------------
-// The full sequence, with the panel window in it (task 25.2)
+// The full sequence, with the panel window in it (tasks 25.2 and 45.1)
 //
-// The five steps did not change. The panel window adds two constraints — CEF's browser
-// is its child, so the window outlives CEF's shutdown; and it is docked, so it leaves
-// REAPER's docker before it is destroyed — and both fit inside step five without
-// moving anything. What `entry/plugin_entry.cpp` performs, in order:
+// The panel window adds two constraints — CEF's browser is its child, so the window
+// outlives CEF's shutdown; and it is docked, so it leaves REAPER's docker before it is
+// destroyed — and both fit inside step five. Task 45.1 moved the transport from fourth
+// to second, because the Socket.IO io thread and the Network Worker both push into the
+// inbound queue and a token exchange waits on a CEF callback. What
+// `entry/plugin_entry.cpp` performs, in order:
 //
 //   1. Unregister the timer.
-//   2. Destroy the Main-Thread Dispatcher and the queues.
-//   3. Shut down CEF: `UiHost::shut_down` closes the browser and calls `CefShutdown`
+//   2. Stop the Network Worker: complete any pending token exchange as a transport
+//      failure, close the Socket.IO connection, and join the worker thread. When no
+//      worker was constructed, because the server host setting was missing or invalid,
+//      there is nothing to stop and the step succeeds.
+//   3. Destroy the Main-Thread Dispatcher and the queues.
+//   4. Shut down CEF: `UiHost::shut_down` closes the browser and calls `CefShutdown`
 //      while the panel window is still alive and docked; then the object graph and the
 //      CEF-backed browser host are destroyed.
-//   4. Close the Socket.IO connection (nothing wired yet; recorded as such).
 //   5. Exit: `release_all` gives the registrations back in reverse — the dock first,
-//      which is `DockWindowRemove`, then the menu item, the action hook, and the action
-//      — and `on_exit` destroys the panel window last of all
+//      which is `DockWindowRemove`, then the keyboard accelerator, the menu item, the
+//      action hook, and the action — and `on_exit` destroys the panel window last of all
 //      (`DockablePanel::destroy_window`, which refuses if the window is still docked or
 //      still holds a browser).
 //
 // The dock is the last registration taken, because it happens when the panel action
 // first fires rather than at load, so it is the first released without any special
-// case. The window could not be destroyed at step three instead: undocking is the dock
+// case. The window could not be destroyed at step four instead: undocking is the dock
 // registration's release, and pulling one registration out of `release_all` early is
 // the two-lists problem the file comment describes.
 
@@ -138,6 +144,12 @@ namespace sesh_ai::entry {
 		// which is how a menu item is contributed.
 		menu_item,
 
+		// "accelerator" — a place in REAPER's keyboard processing, ahead of its action
+		// shortcuts, so keys typed into the panel's browser reach it
+		// (`entry/panel_keyboard_routing.h`). Taken last at load, so it is released
+		// before the menu item, the action hook, and the action, and after the dock.
+		keyboard_accelerator,
+
 		// `DockWindowAddEx` / `DockWindowRemove` rather than `Register`. The panel is a
 		// window REAPER docks, not an entry in a table.
 		dockable_panel
@@ -152,6 +164,8 @@ namespace sesh_ai::entry {
 			return "action hook";
 		case RegistrationKind::menu_item:
 			return "menu item";
+		case RegistrationKind::keyboard_accelerator:
+			return "keyboard accelerator";
 		case RegistrationKind::dockable_panel:
 			return "dockable panel";
 		}
@@ -300,9 +314,8 @@ namespace sesh_ai::entry {
 	// A callable per step rather than an interface with four methods: these reach four
 	// unrelated types, two of which do not exist yet, and what this component is for is
 	// the ordering, not their shapes. An empty callable means there is nothing wired
-	// behind that step — recorded as such rather than as a failure, because during the
-	// build-out "there is no socket to close" and "the socket refused to close" must
-	// not be the same answer.
+	// behind that step — recorded as such rather than as a failure, because "there is no
+	// worker to stop" and "the worker refused to stop" must not be the same answer.
 	//
 	// The fifth step, exit, is this component's own: it releases the registrations it
 	// took at load. There is no callable for it because there is nothing to delegate —
@@ -310,13 +323,18 @@ namespace sesh_ai::entry {
 	// lists get out of step again.
 	struct TeardownSteps {
 		std::function<bool()> unregister_timer;
+
+		// Completes any pending token exchange as a transport failure, closes the
+		// Socket.IO connection, and joins the worker thread. Before the queues, because
+		// the worker and the Socket.IO io thread push into them; before CEF, because a
+		// token exchange waits on a CEF callback.
+		std::function<bool()> stop_network_worker;
+
 		std::function<bool()> destroy_queues;
 
-		// Step three takes the sequence because the UI Host claims the step itself —
+		// Step four takes the sequence because the UI Host claims the step itself —
 		// `UiHost::shut_down(ShutdownSequence&)`. See the file comment.
 		std::function<bool(ShutdownSequence&)> shut_down_cef;
-
-		std::function<bool()> close_socket_io_connection;
 
 		// Anything the exit step has to do beyond releasing the registrations. Optional.
 		// Runs after `release_all`, which is what makes it the place the panel window is
@@ -562,27 +580,29 @@ namespace sesh_ai::entry {
 
 			timer_started_ = false;
 
-			// Two: the queues. After the timer, so nothing is draining them; before CEF
-			// and the socket, so nothing is left holding work whose destination is gone.
+			// Two: the Network Worker. After the timer, so no tick posts to it; before the
+			// queues, because it and the Socket.IO io thread push into them; before CEF,
+			// because a pending token exchange waits on a CEF callback.
+			if (!perform_step(
+					sequence,
+					ShutdownStep::stop_network_worker,
+					teardown_.stop_network_worker,
+					report)) {
+				return report;
+			}
+
+			// Three: the queues. After the timer and the worker, so nothing is draining
+			// them and nothing is pushing into them.
 			if (!perform_step(sequence, ShutdownStep::destroy_queues, teardown_.destroy_queues, report)) {
 				return report;
 			}
 
-			// Three: CEF, claimed by the UI Host rather than here.
+			// Four: CEF, claimed by the UI Host rather than here.
 			if (!perform_cef_step(sequence, report)) {
 				return report;
 			}
 
 			panel_browser_created_ = false;
-
-			// Four: the socket.
-			if (!perform_step(
-					sequence,
-					ShutdownStep::close_socket_io_connection,
-					teardown_.close_socket_io_connection,
-					report)) {
-				return report;
-			}
 
 			// Five: exit, which is where the registrations taken at load go back.
 			if (!perform_exit_step(sequence, report)) {
@@ -642,9 +662,9 @@ namespace sesh_ai::entry {
 			return true;
 		}
 
-		// Step three. The UI Host records `shut_down_cef` itself, so this hands over the
+		// Step four. The UI Host records `shut_down_cef` itself, so this hands over the
 		// sequence and then checks that the step was actually claimed — a CEF step that
-		// advanced nothing must not let the socket close on top of a live browser.
+		// advanced nothing must not let the exit step run on top of a live browser.
 		bool perform_cef_step(ShutdownSequence& sequence, ShutdownReport& report)
 		{
 			if (!teardown_.shut_down_cef) {
@@ -668,8 +688,8 @@ namespace sesh_ai::entry {
 				report.step_failed = true;
 				report.failed_step = ShutdownStep::shut_down_cef;
 				report.failure_description = step_claimed
-					? "teardown stopped: cef refused to shut down, and the socket must not "
-						"close on top of a live browser"
+					? "teardown stopped: cef refused to shut down, and the panel window must "
+						"not be destroyed around a live browser"
 					: "teardown stopped: the cef step did not claim 'shut down cef' from the "
 						"sequence, so nothing proves cef is down";
 

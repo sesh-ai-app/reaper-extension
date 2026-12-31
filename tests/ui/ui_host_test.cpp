@@ -8,20 +8,21 @@
 // could. Same approach as `auth/secret_string_test.cpp` and `StreamKey`'s deleted
 // insertion operator.
 //
-// **Teardown order.** Unregister the timer, destroy the queues, shut down CEF, close
-// the socket, exit. Out of order, REAPER crashes on quit. The UI Host owns the third
-// step and refuses it when the first two have not happened — refuses *before* touching
-// CEF, so the browser is still alive when the violation is caught.
+// **Teardown order.** Unregister the timer, stop the Network Worker, destroy the queues
+// and the dispatcher, shut down CEF, exit. Out of order, REAPER crashes on quit. The UI
+// Host owns the fourth step and refuses it when the first three have not happened —
+// refuses *before* touching CEF, so the browser is still alive when the violation is
+// caught.
 //
 // **`file://` assets and the sign-in navigation are different paths.** The React
 // application is loaded from disk; the Cognito managed login page is a navigation to a
 // real `https` URL. Both directions are checked: a local page must not reach the
 // network, and the sign-in navigation must not be pointed at a local path.
 //
-// **Platform configuration.** Requirement 15.7's three concerns are packaging, not
-// logic, so they are asserted as data. What cannot be checked without a CEF
-// distribution — that the helper bundles are signed acceptably, that the Windows loader
-// is found, that `chrome-sandbox` is setuid, that shutdown returns cleanly — is named in
+// **Platform configuration.** Requirement 15.7's concerns are packaging, not logic, so
+// they are asserted as data. What cannot be checked without a CEF distribution — that
+// the helper bundles are signed acceptably, that the Windows loader is found, that
+// shutdown returns cleanly — is named in
 // `ui/ui_host.h` and left to a manual test session, as design.md's coverage section
 // says.
 
@@ -732,17 +733,30 @@ TEST_CASE("the teardown order is the one requirement 1.2 fixes", "[ui][host][tea
 {
 	// Stated rather than inferred. Every other test in this section depends on this
 	// order being right, so the order itself is asserted literally: the timer stops
-	// first so no tick can reach a torn-down browser, the queues go next so nothing is
-	// left with no destination, CEF third because a tick and a queue both outlive it
-	// otherwise, the socket fourth, and the process last.
+	// first so no tick can reach a torn-down browser, the Network Worker second because
+	// it and the Socket.IO io thread push into the queues and a token exchange waits on
+	// CEF, the queues third so nothing is left with no destination, CEF fourth because
+	// a tick, a queue, and a token exchange all outlive it otherwise, and the process
+	// last.
 	constexpr auto order = ShutdownSequence::required_order();
 
 	STATIC_REQUIRE(order.size() == 5);
 	STATIC_REQUIRE(order[0] == ShutdownStep::unregister_timer);
-	STATIC_REQUIRE(order[1] == ShutdownStep::destroy_queues);
-	STATIC_REQUIRE(order[2] == ShutdownStep::shut_down_cef);
-	STATIC_REQUIRE(order[3] == ShutdownStep::close_socket_io_connection);
+	STATIC_REQUIRE(order[1] == ShutdownStep::stop_network_worker);
+	STATIC_REQUIRE(order[2] == ShutdownStep::destroy_queues);
+	STATIC_REQUIRE(order[3] == ShutdownStep::shut_down_cef);
 	STATIC_REQUIRE(order[4] == ShutdownStep::exit_extension);
+}
+
+TEST_CASE("each teardown step describes itself in the words of requirement 1.2", "[ui][host][teardown]")
+{
+	// The description is what a violation's log line names, so a producer's log says
+	// which step was out of order in the terms the design uses.
+	STATIC_REQUIRE(describe(ShutdownStep::unregister_timer) == "unregister the timer");
+	STATIC_REQUIRE(describe(ShutdownStep::stop_network_worker) == "stop the network worker");
+	STATIC_REQUIRE(describe(ShutdownStep::destroy_queues) == "destroy the queues and the dispatcher");
+	STATIC_REQUIRE(describe(ShutdownStep::shut_down_cef) == "shut down cef");
+	STATIC_REQUIRE(describe(ShutdownStep::exit_extension) == "exit");
 }
 
 TEST_CASE("the sequence accepts the required order and nothing else", "[ui][host][teardown]")
@@ -771,10 +785,10 @@ TEST_CASE("the sequence accepts the required order and nothing else", "[ui][host
 		CHECK_FALSE(sequence.record(ShutdownStep::shut_down_cef));
 		REQUIRE(sequence.violations().size() == 1);
 		CHECK(sequence.violations().front().attempted_step == ShutdownStep::shut_down_cef);
-		CHECK(sequence.violations().front().expected_step == ShutdownStep::destroy_queues);
+		CHECK(sequence.violations().front().expected_step == ShutdownStep::stop_network_worker);
 		CHECK(sequence.violations().front().description
-			== "teardown step 'shut down cef' was attempted but 'destroy the queues' was "
-				"required next");
+			== "teardown step 'shut down cef' was attempted but 'stop the network worker' "
+				"was required next");
 		CHECK(sequence.broken());
 	}
 
@@ -837,11 +851,29 @@ TEST_CASE("the UI Host will not shut CEF down out of turn", "[ui][host][teardown
 		CHECK(sequence.broken());
 	}
 
+	SECTION("with the network worker still running")
+	{
+		// A token exchange the worker is waiting on is completed by a CEF callback
+		// (the CEF Token Endpoint), so the worker has to be joined before CEF goes.
+		ShutdownSequence sequence;
+
+		REQUIRE(sequence.record(ShutdownStep::unregister_timer));
+
+		const auto outcome = ui_host.shut_down(sequence);
+
+		CHECK_FALSE(outcome.cef_shut_down);
+		CHECK(outcome.refusal == BridgeRefusalReason::shutdown_step_out_of_order);
+		CHECK(sequence.violations().back().expected_step == ShutdownStep::stop_network_worker);
+		CHECK(browser_host.shut_down_cef_call_count == 0);
+		CHECK_FALSE(ui_host.cef_shut_down());
+	}
+
 	SECTION("with the queues still alive")
 	{
 		ShutdownSequence sequence;
 
 		REQUIRE(sequence.record(ShutdownStep::unregister_timer));
+		REQUIRE(sequence.record(ShutdownStep::stop_network_worker));
 
 		CHECK_FALSE(ui_host.shut_down(sequence).cef_shut_down);
 		CHECK(browser_host.shut_down_cef_call_count == 0);
@@ -869,7 +901,7 @@ TEST_CASE("the UI Host will not shut CEF down out of turn", "[ui][host][teardown
 		CHECK(ui_host.cef_shut_down());
 		CHECK_FALSE(ui_host.browser_created());
 		CHECK_FALSE(sequence.broken());
-		CHECK(sequence.is_next(ShutdownStep::close_socket_io_connection));
+		CHECK(sequence.is_next(ShutdownStep::exit_extension));
 	}
 
 	SECTION("a second shutdown is reported, not attempted again")
@@ -942,6 +974,12 @@ TEST_CASE("every platform gets its own process and its own subprocess binary", "
 		// The extension is a shared library inside REAPER, so CEF cannot re-execute the
 		// host binary to make a renderer. Every platform ships its own helper.
 		CHECK_FALSE(configuration.subprocess_executable_name.empty());
+
+		// Off everywhere: Chromium's sandbox assumes it owns the host process and its
+		// bundle or install, and inside REAPER it owns neither. The helper is built
+		// without CEF's sandbox support on macOS and Linux to match, so turning this
+		// back on for one platform has to change that build as well.
+		CHECK_FALSE(configuration.process_sandbox_enabled);
 	}
 }
 
@@ -955,11 +993,14 @@ TEST_CASE("each platform carries its own CEF concern and not the others'", "[ui]
 		CHECK(configuration.helper_processes_require_individual_code_signatures);
 		CHECK(configuration.helper_process_bundle_names.size() == 5);
 		CHECK(configuration.framework_bundle_name == "Chromium Embedded Framework.framework");
-		CHECK(configuration.process_sandbox_enabled);
 
-		// Not Windows' concern and not Linux's.
+		// The browser process is REAPER's, and without the mock keychain Chromium asks
+		// the producer to let REAPER read "Chromium Safe Storage". Exactly this switch,
+		// so nothing else rides along unnoticed.
+		CHECK(configuration.browser_process_switches == std::vector<std::string>{"use-mock-keychain"});
+
+		// Not Windows' concern.
 		CHECK_FALSE(configuration.loader_must_sit_beside_extension_binary);
-		CHECK_FALSE(configuration.process_sandbox_requires_setuid_helper);
 	}
 
 	SECTION("Windows — the loader beside the extension binary")
@@ -970,25 +1011,22 @@ TEST_CASE("each platform carries its own CEF concern and not the others'", "[ui]
 		CHECK(configuration.loader_must_sit_beside_extension_binary);
 		CHECK(configuration.loader_file_name == "libcef.dll");
 
-		// The sandbox has to be initialized in the host executable's entry point, and
-		// that executable is REAPER's. False rather than a setting that looks enabled.
-		CHECK_FALSE(configuration.process_sandbox_enabled);
-
 		CHECK_FALSE(configuration.helper_processes_require_individual_code_signatures);
 		CHECK(configuration.helper_process_bundle_names.empty());
+		// The keychain is macOS's.
+		CHECK(configuration.browser_process_switches.empty());
 	}
 
-	SECTION("Linux — the setuid sandbox helper")
+	SECTION("Linux — the helper beside libcef.so, and nothing else to place")
 	{
 		const CefPlatformConfiguration configuration =
 			cef_platform_configuration_for(HostPlatform::linux);
 
-		CHECK(configuration.process_sandbox_requires_setuid_helper);
-		CHECK(configuration.sandbox_helper_file_name == "chrome-sandbox");
-		CHECK(configuration.process_sandbox_enabled);
+		CHECK(configuration.subprocess_executable_name == "sesh_ai_cef_helper");
 
 		CHECK_FALSE(configuration.loader_must_sit_beside_extension_binary);
 		CHECK(configuration.framework_bundle_name.empty());
+		CHECK(configuration.browser_process_switches.empty());
 	}
 }
 

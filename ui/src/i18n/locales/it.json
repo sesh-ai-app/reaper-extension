@@ -40,6 +40,23 @@
 		"signInAgain": "Il tuo accesso non è più valido. Accedi di nuovo per ricollegarti.",
 		"failedAttempts": "Tentativi falliti dall'ultima connessione: {{attempts}}"
 	},
+	"signIn": {
+		"regionLabel": "Accesso",
+		"signedOut": "Non hai effettuato l'accesso.",
+		"failed": "L'accesso non è stato completato.",
+		"failureReasonLabel": "Motivo:",
+		"inProgress": "Accesso in corso.",
+		"signedIn": "Accesso effettuato.",
+		"signInButton": "Accedi",
+		"sendRefused": "Il pannello non è riuscito a raggiungere l'estensione, quindi l'accesso non è stato avviato. Riprova.",
+		"notConfigured": {
+			"heading": "Sesh AI non è configurato",
+			"explanation": "L'accesso e la connessione restano disattivati finché queste impostazioni non vengono corrette. Impostale come variabili d'ambiente o nel file delle impostazioni di Sesh AI, poi riavvia REAPER.",
+			"missing": "<settingName>{{setting}}</settingName> manca.",
+			"invalid": "<settingName>{{setting}}</settingName> non è valido.",
+			"malformedSettingsFile": "Il file delle impostazioni non è formattato correttamente, quindi nessuno dei suoi valori è stato usato."
+		}
+	},
 	"streamError": {
 		"heading": "Qualcosa è andato storto",
 		"dismiss": "Chiudi",

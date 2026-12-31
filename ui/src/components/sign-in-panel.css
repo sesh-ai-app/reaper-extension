@@ -1,0 +1,109 @@
+/*
+ * The sign-in panel. In every state but one it is a compact readout in the header, beside
+ * the connection status: the state in IBM Plex Mono with a dot, and the sign-in button
+ * where pressing it does something. "Not configured" is a block across the header instead,
+ * because it is the only thing the panel can usefully show in that state.
+ *
+ * Colors and fonts are the `--sesh-*` tokens (branding/Sesh-AI-Branding-v0.2.md, section
+ * 3), and nothing here loads from the network. Status is never carried by color alone
+ * (guide section 3): every state has its own text, and the dot only repeats it.
+ */
+
+.sign-in-panel {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 0.25rem 0.625rem;
+	min-width: 0;
+	font-size: 0.8125rem;
+}
+
+.sign-in-panel__status {
+	display: inline-flex;
+	align-items: center;
+	gap: 0.4375rem;
+	font-family: var(--sesh-font-mono);
+	white-space: nowrap;
+}
+
+.sign-in-panel__status::before {
+	content: "";
+	flex: none;
+	width: 0.4375rem;
+	height: 0.4375rem;
+	border: 1px solid var(--sesh-text-muted);
+	border-radius: 50%;
+}
+
+.sign-in-panel--signedIn .sign-in-panel__status::before,
+.sign-in-panel--refreshing .sign-in-panel__status::before {
+	border-color: var(--sesh-green);
+	background: var(--sesh-green);
+}
+
+.sign-in-panel--awaitingSignIn .sign-in-panel__status::before,
+.sign-in-panel--exchangingCode .sign-in-panel__status::before {
+	border-color: var(--sesh-eggplant);
+	background: var(--sesh-eggplant);
+}
+
+.sign-in-panel__failure-reason {
+	flex-basis: 100%;
+	max-width: 60ch;
+	color: var(--sesh-text-muted);
+}
+
+.sign-in-panel__button {
+	min-height: 1.75rem;
+	padding: 0.1875rem 0.75rem;
+}
+
+.sign-in-panel__send-refused {
+	flex-basis: 100%;
+	max-width: 60ch;
+}
+
+.sign-in-panel--notConfigured {
+	flex-basis: 100%;
+	flex-direction: column;
+	flex-wrap: nowrap;
+	align-items: stretch;
+	gap: 0.375rem;
+	/*
+	 * Half the panel, or less in a short dock: what is left after about 14rem for the rest
+	 * of the header and the prompt box, so a 320 px dock keeps the prompt box on screen.
+	 * Never under 4.5rem, which shows the heading and the first line of the explanation.
+	 */
+	max-height: min(50vh, max(4.5rem, calc(100vh - 14rem)));
+	padding: 0.625rem 0.75rem;
+	overflow-y: auto;
+	border: 1px solid var(--sesh-border);
+	border-left: 3px solid var(--sesh-eggplant);
+	border-radius: 6px;
+	background: var(--sesh-surface);
+	font-size: 0.875rem;
+}
+
+.sign-in-panel__heading {
+	font-size: 0.9375rem;
+	font-weight: 600;
+}
+
+.sign-in-panel__explanation {
+	color: var(--sesh-text-muted);
+}
+
+.sign-in-panel__problems {
+	padding-left: 1.25rem;
+}
+
+.sign-in-panel__problem + .sign-in-panel__problem {
+	margin-top: 0.25rem;
+}
+
+.sign-in-panel__setting-name {
+	color: var(--sesh-text);
+	font-family: var(--sesh-font-mono);
+	font-size: 0.8125rem;
+	overflow-wrap: anywhere;
+}

@@ -2,7 +2,7 @@
  * Unit tests for the send half: what reaches `seshAiBridgeSend`, and what is refused
  * before it gets there.
  *
- * **Validates: Requirements 13.2, 13.3, 15.2, 15.4**
+ * **Validates: Requirements 13.2, 13.3, 15.2, 15.4, 30.1**
  */
 
 import { describe, expect, it } from 'vitest';
@@ -11,13 +11,16 @@ import {
 	agentResponseBridgeMessageName,
 	confirmationApprovalBridgeMessageName,
 	confirmationRejectionBridgeMessageName,
+	panelSignInBridgeMessageName,
 	producerPromptBridgeMessageName,
+	signInStateBridgeMessageName,
 } from './contract';
 import {
 	maximumPromptTextLength,
 	sendBridgeMessage,
 	sendConfirmationApproval,
 	sendConfirmationRejection,
+	sendPanelSignIn,
 	sendProducerPrompt,
 	type BridgeSendLogger,
 	type BridgeSendOptions,
@@ -180,6 +183,49 @@ describe('sending a confirmation decision', () => {
 
 		expect(sendConfirmationApproval('', recording.options).disposition)
 			.toBe('empty_request_id');
+		expect(recording.sent).toHaveLength(0);
+	});
+});
+
+describe('sending the panel sign-in request', () => {
+	it('sends an empty object under panel:sign_in', () => {
+		// `{}` rather than an empty string: the UI Host refuses an empty payload, and
+		// `panel-sign-in.schema.json` accepts this object and nothing else.
+		const recording = recordingTarget();
+
+		const outcome = sendPanelSignIn(recording.options);
+
+		expect(outcome.disposition).toBe('sent');
+		expect(recording.sent).toStrictEqual([
+			{ messageName: panelSignInBridgeMessageName, serializedJson: '{}' },
+		]);
+		expect(recording.warnings).toHaveLength(0);
+	});
+
+	it('refuses a panel sign-in carrying a property the schema would refuse', () => {
+		const recording = recordingTarget();
+
+		const outcome = sendBridgeMessage(
+			panelSignInBridgeMessageName,
+			{ reason: 'retry' } as never,
+			recording.options,
+		);
+
+		expect(outcome.disposition).toBe('unexpected_payload_property');
+		expect(recording.sent).toHaveLength(0);
+	});
+
+	it('refuses the sign-in state view offered to the send path', () => {
+		// `view:sign_in_state` only travels from C++, and the UI cannot claim a state.
+		const recording = recordingTarget();
+
+		const outcome = sendBridgeMessage(
+			signInStateBridgeMessageName as never,
+			{ state: 'signedIn', settingProblems: [] } as never,
+			recording.options,
+		);
+
+		expect(outcome.disposition).toBe('wrong_direction');
 		expect(recording.sent).toHaveLength(0);
 	});
 });

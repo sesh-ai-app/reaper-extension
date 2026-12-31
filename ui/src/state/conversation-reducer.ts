@@ -22,6 +22,16 @@
  * producer is looking at a complete answer.
  *
  * ---------------------------------------------------------------------------
+ * A response is a message, and a turn can hold more than one
+ *
+ * When the agent pauses for a confirmation, the server stops the response (`tool_use`), and
+ * after the producer answers it streams the continuation on the same `turnId` under a new
+ * `messageId`. The presenter publishes the continuation as a new response, and this files
+ * each one under its own `messageId`: the first when its stop arrives, the second when its
+ * own does. A response that is superseded while still streaming here is filed with the text
+ * it had, because the presenter has already moved on from it.
+ *
+ * ---------------------------------------------------------------------------
  * A resolution dismisses the prompt holding its `requestId`, and no other
  *
  * `ConfirmationResolutionView` is keyed by `requestId` rather than meaning "the current
@@ -36,6 +46,7 @@ import type {
 	ConnectionStateView,
 	PendingConfirmationView,
 	ScriptDownloadPayload,
+	SignInStateView,
 	StreamErrorView,
 	StreamIngestDisplay,
 } from '../bridge/payloads';
@@ -106,6 +117,17 @@ export interface ConversationState {
 	/** The last connection status published, or `null` before the first one. Not a guess at "disconnected". */
 	connection: ConnectionStateView | null;
 
+	/**
+	 * The last sign-in state published, or `null` before the first one. A field of its own
+	 * rather than part of `connection`, because the two are independent: a producer can be
+	 * signed in and disconnected, or connected while a refresh is in flight. Null rather than
+	 * a guessed `signedOut`, because the extension may be `notConfigured`, and a sign-in
+	 * button shown during startup to a producer who cannot sign in is a button that does
+	 * nothing. The UI host sends the state once the page has loaded (requirement 30.5), so
+	 * null lasts about one timer tick.
+	 */
+	signIn: SignInStateView | null;
+
 	/** The confirmation awaiting the producer, or `null`. Superseded by a newer one. */
 	pendingConfirmation: PendingConfirmationView | null;
 
@@ -134,6 +156,7 @@ export const initialConversationState: ConversationState = {
 	streamingResponse: null,
 	conversationId: null,
 	connection: null,
+	signIn: null,
 	pendingConfirmation: null,
 	confirmationAnswerSubmitted: false,
 	latestConfirmationResolution: null,
@@ -142,7 +165,7 @@ export const initialConversationState: ConversationState = {
 	scriptDownloads: [],
 };
 
-/** Everything that changes the conversation: the seven inbound messages, and what the UI did. */
+/** Everything that changes the conversation: the eight inbound messages, and what the UI did. */
 export type ConversationAction = { kind: 'producerPromptSent'; id: string; promptText: string; sentAt: number }
 
 	/** `view:agent_response`. */
@@ -159,6 +182,9 @@ export type ConversationAction = { kind: 'producerPromptSent'; id: string; promp
 
 	/** `view:connection_state`. */
 	| { kind: 'connectionStatePublished'; view: ConnectionStateView }
+
+	/** `view:sign_in_state`. */
+	| { kind: 'signInStatePublished'; view: SignInStateView }
 
 	/** `view:stream_error`. */
 	| { kind: 'streamErrorPublished'; view: StreamErrorView }
@@ -238,6 +264,25 @@ function withFinishedResponse(
 	return replaced;
 }
 
+/**
+ * True when `next` is a different response from the one streaming on screen, and the one on
+ * screen has text worth keeping. A response is its `messageId` (or its `turnId` when it has
+ * none): one turn can hold two, because the response after a confirmation streams on the same
+ * turn under a new message. An empty streaming response has nothing to file.
+ */
+function supersedesStreamingResponse(
+	current: AgentResponseView | null,
+	next: AgentResponseView,
+): current is AgentResponseView {
+	if (current === null || current.state !== 'streaming' || current.text.length === 0) {
+		return false;
+	}
+
+	const currentIdentifier = assistantMessageIdentifierFor(current);
+
+	return currentIdentifier.length > 0 && currentIdentifier !== assistantMessageIdentifierFor(next);
+}
+
 export function conversationReducer(
 	state: ConversationState,
 	action: ConversationAction,
@@ -274,16 +319,27 @@ export function conversationReducer(
 				return { ...state, streamingResponse: null, conversationId };
 			}
 
+			// A view for another message while one is still streaming here: the presenter
+			// moved on — to the continuation it streams after a confirmation, on the same
+			// turn under a new `messageId`, or to a new turn — and the stop for the one on
+			// screen was missed. The presenter no longer holds that text, so it is filed
+			// now rather than replaced and lost.
+			const messages = supersedesStreamingResponse(state.streamingResponse, view)
+				? withFinishedResponse(state.messages, state.streamingResponse)
+				: state.messages;
+
 			if (view.state === 'ended') {
 				return {
 					...state,
-					messages: withFinishedResponse(state.messages, view),
+					messages: withFinishedResponse(messages, view),
 					streamingResponse: null,
 					conversationId,
 				};
 			}
 
-			return { ...state, streamingResponse: view, conversationId };
+			return {
+				...state, messages, streamingResponse: view, conversationId,
+			};
 		}
 
 		case 'confirmationPending':
@@ -319,6 +375,12 @@ export function conversationReducer(
 
 		case 'connectionStatePublished':
 			return { ...state, connection: action.view };
+
+		case 'signInStatePublished':
+			// Replaced, and nothing else touched. The connection status is the Transport
+			// Client's to publish; inferring it from a sign-in state would show "connected" to
+			// a signed-in producer whose socket is down.
+			return { ...state, signIn: action.view };
 
 		case 'streamErrorPublished':
 			return { ...state, streamError: action.view };

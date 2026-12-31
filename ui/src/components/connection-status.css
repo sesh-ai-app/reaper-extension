@@ -1,0 +1,57 @@
+/*
+ * The connection status, as a compact readout in the header. The state line is IBM Plex
+ * Mono (a status readout, guide section 4) with a dot before it; the dot is decoration and
+ * the words carry the state (guide section 3). What the producer has to do is a sentence,
+ * so it stays in Inter and takes its own line.
+ */
+
+.connection-status {
+	display: flex;
+	flex-wrap: wrap;
+	align-items: center;
+	gap: 0.125rem 0.75rem;
+	min-width: 0;
+	font-size: 0.8125rem;
+}
+
+.connection-status__state {
+	display: inline-flex;
+	align-items: center;
+	gap: 0.4375rem;
+	font-family: var(--sesh-font-mono);
+	white-space: nowrap;
+}
+
+.connection-status__state::before {
+	content: "";
+	flex: none;
+	width: 0.4375rem;
+	height: 0.4375rem;
+	border: 1px solid var(--sesh-text-muted);
+	border-radius: 50%;
+}
+
+.connection-status--connected .connection-status__state::before {
+	border-color: var(--sesh-green);
+	background: var(--sesh-green);
+}
+
+.connection-status--reconnecting .connection-status__state::before {
+	border-color: var(--sesh-eggplant);
+	background: var(--sesh-eggplant);
+}
+
+.connection-status__failed-attempts {
+	color: var(--sesh-text-muted);
+	font-family: var(--sesh-font-mono);
+}
+
+.connection-status__required-action,
+.connection-status__server-notice {
+	flex-basis: 100%;
+	max-width: 60ch;
+}
+
+.connection-status__server-notice {
+	color: var(--sesh-text-muted);
+}

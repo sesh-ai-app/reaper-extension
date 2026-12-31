@@ -715,6 +715,46 @@ namespace sesh_ai::daw::tools
 
 			return read_request(*context.call.validated_input, request);
 		}
+
+		// The GUIDs target resolution produced, written over the ones the reader took
+		// out of the payload (requirement 9.1).
+		//
+		// This is how a name pattern reaches these handlers. The reader sees the payload
+		// alone, so it can copy a `guid` selector but has nothing to write for a
+		// `namePattern` one; the Tool Executor has already run every selector through the
+		// Object Resolver — name, then learned alias, then structural role — and refused
+		// the call when one matched no track or several. So by the time a handler runs,
+		// `resolved_targets` holds one track per selector, in the order
+		// `tool_call_reader.h` read them: one per `changes` entry for `set_track_state`,
+		// one per `tracks` entry for `list_tracks`.
+		//
+		// Positional, and only as far as resolution reached. A call driven without
+		// selectors (the suite's direct calls) keeps what the reader read, and an entry
+		// left without a GUID reaches `apply_*` as a track no project contains, which it
+		// reports as `track_state_unknown_track` rather than guessing.
+		inline void take_resolved_track_guids(
+			const std::vector<ResolvedTrack>& resolved_targets,
+			std::vector<std::string>& track_guids)
+		{
+			for (std::size_t position = 0;
+				position < resolved_targets.size() && position < track_guids.size();
+				++position)
+			{
+				track_guids[position] = resolved_targets[position].reference.guid;
+			}
+		}
+
+		inline void take_resolved_track_guids(
+			const std::vector<ResolvedTrack>& resolved_targets,
+			std::vector<track_state_change>& changes)
+		{
+			for (std::size_t position = 0;
+				position < resolved_targets.size() && position < changes.size();
+				++position)
+			{
+				changes[position].track_guid = resolved_targets[position].reference.guid;
+			}
+		}
 	}
 
 	// Every handler's first check. A host missing a function reports an empty project
@@ -1472,6 +1512,8 @@ namespace sesh_ai::daw::tools
 							write_result);
 					}
 
+					detail::take_resolved_track_guids(context.resolved_targets, request.changes);
+
 					return detail::reported_track_state_result<JsonValue>(
 						apply_set_track_state(host, alias_store, request),
 						write_result);
@@ -1496,6 +1538,8 @@ namespace sesh_ai::daw::tools
 							list_tracks_tool_name,
 							detail::unreadable_track_state_input_error(list_tracks_tool_name));
 					}
+
+					detail::take_resolved_track_guids(context.resolved_targets, request.track_guids);
 
 					track_state_outcome<list_tracks_result> outcome =
 						apply_list_tracks(host, learned_aliases, request);

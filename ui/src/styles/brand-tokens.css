@@ -1,0 +1,26 @@
+/*
+ * The Sesh AI color and font tokens, copied from the CSS baseline in the monorepo's
+ * branding/Sesh-AI-Branding-v0.2.md (section 3). That guide is the source; change a value
+ * there first, then here.
+ *
+ * Fonts: the Inter and IBM Plex Mono files are bundled (`fonts.ts`), and nothing loads
+ * from the network (guide section 7). Each stack still names the platform's fonts after
+ * the brand font, for the scripts neither covers, such as Japanese.
+ *
+ * Only the tokens are declared here. `base.css` and the component stylesheets use them,
+ * and no stylesheet in the panel names a color of its own.
+ */
+
+:root {
+	color-scheme: dark;
+	--sesh-bg: #151519;
+	--sesh-surface: #24232b;
+	--sesh-eggplant: #83718e;
+	--sesh-green: #4caf50;
+	--sesh-text: #e6e4e9;
+	--sesh-text-muted: #a9a4af;
+	--sesh-border: #393740;
+	--sesh-icon-eggplant: #977fa0;
+	--sesh-font-ui: "Inter", system-ui, sans-serif;
+	--sesh-font-mono: "IBM Plex Mono", ui-monospace, monospace;
+}

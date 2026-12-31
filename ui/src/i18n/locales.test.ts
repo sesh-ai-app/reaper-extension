@@ -75,6 +75,23 @@ function interpolationPlaceholders(value: string): string[] {
 
 const english = flattenTranslations(englishTranslation);
 
+/** The strings the sign-in panel renders, one per state it can show, and the "not configured" list. */
+const signInKeys = [
+	'signIn.regionLabel',
+	'signIn.signedOut',
+	'signIn.failed',
+	'signIn.failureReasonLabel',
+	'signIn.inProgress',
+	'signIn.signedIn',
+	'signIn.signInButton',
+	'signIn.sendRefused',
+	'signIn.notConfigured.heading',
+	'signIn.notConfigured.explanation',
+	'signIn.notConfigured.missing',
+	'signIn.notConfigured.invalid',
+	'signIn.notConfigured.malformedSettingsFile',
+];
+
 /**
  * The six translated locales. English is the reference and is tested separately, for the
  * properties that are about English itself rather than about agreeing with it.
@@ -102,6 +119,12 @@ describe('the English reference bundle', () => {
 			.filter((key) => pluralCategorySuffixes.some((suffix) => key.endsWith(suffix)));
 
 		expect(pluralKeys).toEqual([]);
+	});
+
+	it('carries the sign-in strings', () => {
+		signInKeys.forEach((key) => {
+			expect(english.get(key), key).toBeTruthy();
+		});
 	});
 
 	it('interpolates no count, which is the field a plural category would be selected by', () => {
@@ -152,6 +175,18 @@ describe.each(translatedLocales)('the %s bundle', (_locale, translation) => {
 			.filter((key) => pluralCategorySuffixes.some((suffix) => key.endsWith(suffix)));
 
 		expect(pluralKeys).toEqual([]);
+	});
+
+	it('carries the sign-in strings, keeping the setting-name markup around the placeholder', () => {
+		// Requirements 30.3 and 30.6. The `<settingName>` tag is what `Trans` renders the
+		// setting name into; a translation that dropped it would still pass the placeholder
+		// test above and show the name in prose type.
+		signInKeys.forEach((key) => {
+			expect(translated.get(key), key).toBeTruthy();
+		});
+		['signIn.notConfigured.missing', 'signIn.notConfigured.invalid'].forEach((key) => {
+			expect(translated.get(key), key).toContain('<settingName>{{setting}}</settingName>');
+		});
 	});
 
 	it('leaves the product name untranslated', () => {

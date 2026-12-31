@@ -86,11 +86,14 @@
 // ---------------------------------------------------------------------------
 // One thread, and which one
 //
-// This class holds no lock and is not thread-safe. It belongs to the network thread,
-// which is where the Socket.IO client's callbacks arrive and where the Envelope Codec
-// already runs (requirement 4.5) — so `on_connected`, `on_disconnected`,
-// `on_handshake_rejected`, and `reconnect_if_due` are all called from there and the
-// state has one owner.
+// This class holds no lock and is not thread-safe. It belongs to the Network Worker,
+// which is where the Envelope Codec already runs (requirement 4.5), and the worker is
+// the only thread that calls it (requirement 29.1) — so `on_connected`,
+// `on_disconnected`, `on_handshake_rejected`, `send_envelope`, and `reconnect_if_due`
+// are all called from there and the state has one owner. The Socket.IO client's
+// callbacks arrive on the library's io thread instead, and `SocketIoConnection` does
+// nothing there but post what it saw to the worker's inbox, through
+// `SocketEventReceiver`.
 //
 // That puts `reconnect_if_due` on the network thread rather than on the REAPER timer
 // tick, which is worth being explicit about because the tick is where the rest of this
@@ -123,22 +126,16 @@
 
 #include <auth/secret_string.h>
 #include <transport/schema_bundle_version.h>
+#include <transport/socket_message_conversion.h>
 
 #include <chrono>
 #include <cstddef>
 #include <functional>
+#include <memory>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <utility>
-
-// The Socket.IO client's own type, held only as a pointer by SocketIoConnection so
-// that this header does not include sio_client.h. Naming the class here is a forward
-// declaration of the same type the library defines, the same way transport_handler.h
-// forward-declares reaper_plugin_info_t.
-namespace sio {
-	class client;
-}
 
 namespace sesh_ai::transport {
 
@@ -441,9 +438,11 @@ namespace sesh_ai::transport {
 	// `expired_token` — one of the codes above — and then drops the socket. Its
 	// `TOKEN_EXPIRED_DISCONNECT_REASON` of `token_expired` is an internal registry and
 	// log value that never crosses the wire, so nothing on this side should be matching
-	// it. The Message Dispatcher hands the envelope's code to `on_disconnected`, which
-	// runs it through the same classification as a handshake refusal, and the recovery
-	// is the refresh-and-retry-once path requirement 3.6 already describes.
+	// it. The Network Worker, which decodes every inbound envelope, hands that
+	// envelope's `payload.code` to `on_disconnected` before pushing the envelope on for
+	// the UI (requirement 29.5, task 41). `on_disconnected` runs it through the same
+	// classification as a handshake refusal, and the recovery is the
+	// refresh-and-retry-once path requirement 3.6 already describes.
 
 	// The refusal reasons this client distinguishes, which is fewer than the codes
 	// above because several of them call for the same response.
@@ -555,9 +554,99 @@ namespace sesh_ai::transport {
 		return line;
 	}
 
-	// Where SocketIoConnection hands that line. Called on the Socket.IO client's io
-	// thread, so whatever is behind it must be safe to call from there.
-	using certificate_refusal_reporter = std::function<void(std::string_view line)>;
+	// -----------------------------------------------------------------------
+	// Envelopes on the socket
+	// -----------------------------------------------------------------------
+
+	// The Socket.IO event every envelope travels on, in both directions.
+	// `ENVELOPE_EVENT_NAME` in the server's socket-io-manager.js, quoted.
+	inline constexpr std::string_view envelope_event_name{"envelope"};
+
+	// The line the Network Worker writes when the io thread did not emit an outbound
+	// envelope. One line per envelope, naming its type (requirement 29.6).
+	//
+	// With no refusal, the socket was not connected when the send reached the io
+	// thread. The envelope is dropped rather than queued because the library would
+	// otherwise replay it into the next session. With a refusal, the encoded text could
+	// not be turned into a Socket.IO message tree, which a validated envelope should
+	// never produce.
+	inline std::string describe_outbound_envelope_dropped(
+		std::string_view envelope_type,
+		std::optional<SocketMessageConversionRefusal> conversion_refusal
+	)
+	{
+		std::string line{"Dropped an outbound "};
+
+		line.append(envelope_type);
+
+		if (conversion_refusal.has_value()) {
+			line.append(" envelope: it could not be converted to a Socket.IO message (");
+			line.append(describe_socket_message_conversion_refusal(*conversion_refusal));
+			line.append(").");
+		} else {
+			line.append(" envelope: the socket was not connected, and an envelope is not replayed into a later connection.");
+		}
+
+		return line;
+	}
+
+	// The line the Network Worker writes when an inbound `envelope` event could not be
+	// turned into text. It names the reason and nothing the server sent.
+	inline std::string describe_inbound_envelope_refused(SocketMessageConversionRefusal conversion_refusal)
+	{
+		std::string line{"Refused an inbound envelope: "};
+
+		line.append(describe_socket_message_conversion_refusal(conversion_refusal));
+		line.push_back('.');
+
+		return line;
+	}
+
+	// Where `SocketIoConnection` reports what happened on the socket (task 40.2).
+	//
+	// Every call arrives on the Socket.IO client's io thread. The production receiver,
+	// transport/network_worker_socket_event_receiver.h, posts one Network Worker inbox
+	// item per call and does nothing else, which is how the io thread calls into no
+	// component (requirement 29.1). Whatever is behind it must be safe to call from that
+	// thread and must not block.
+	//
+	// The connection events follow one rule: each attempt `open` started ends in
+	// exactly one of `handshake_accepted` or `handshake_rejected`, and an accepted one
+	// ends in exactly one `connection_dropped`. An attempt or connection that
+	// `SocketConnection::close` ended reports nothing more, because the Transport Client
+	// asked for it.
+	class SocketEventReceiver {
+	public:
+		virtual ~SocketEventReceiver() = default;
+
+		// The server's middleware accepted the handshake. `TransportClient::on_connected`.
+		virtual void handshake_accepted() = 0;
+
+		// The server refused the handshake, or the attempt failed before it had an
+		// answer. `server_rejection_code` is `data.code` off the refusal, and empty when
+		// there was none. `TransportClient::on_handshake_rejected`.
+		virtual void handshake_rejected(std::string server_rejection_code) = 0;
+
+		// An accepted connection ended without being asked to.
+		// `TransportClient::on_disconnected`.
+		virtual void connection_dropped() = 0;
+
+		// The text of one inbound `envelope` event, not yet decoded or validated.
+		virtual void inbound_envelope_text_received(std::string envelope_text) = 0;
+
+		// An inbound `envelope` event that could not be turned into text.
+		virtual void inbound_envelope_refused(SocketMessageConversionRefusal conversion_refusal) = 0;
+
+		// An outbound envelope that was not emitted. See
+		// `describe_outbound_envelope_dropped`.
+		virtual void outbound_envelope_dropped(
+			std::string envelope_type,
+			std::optional<SocketMessageConversionRefusal> conversion_refusal
+		) = 0;
+
+		// One `describe_certificate_refusal` line.
+		virtual void certificate_refused(std::string log_line) = 0;
+	};
 
 	// -----------------------------------------------------------------------
 	// The retry-once bound, as a state
@@ -752,6 +841,16 @@ namespace sesh_ai::transport {
 		// closed, and must not receive a disconnect callback it has to reason about as
 		// a new event.
 		virtual void close() = 0;
+
+		// Hands one encoded and validated envelope to the socket, to be emitted as an
+		// `envelope` event. `envelope_type` is the envelope's `type`, for the log line
+		// if it is dropped.
+		//
+		// Asynchronous, and not a promise to send. The connection is checked again
+		// where the send happens, and an envelope that finds it closed is dropped and
+		// reported rather than queued for a later connection (requirement 29.6). So
+		// there is nothing to return.
+		virtual void send_envelope(std::string envelope_type, std::string envelope_text) = 0;
 	};
 
 	// What a token refresh did. The same three fields as
@@ -822,6 +921,27 @@ namespace sesh_ai::transport {
 	using steady_clock = std::chrono::steady_clock;
 	using clock_reader = std::function<steady_clock::time_point()>;
 
+	// What `TransportClient::send_envelope` did with an envelope.
+	enum class envelope_send_outcome {
+		// Given to the socket, which may still drop it. See `SocketConnection::send_envelope`.
+		handed_to_socket,
+
+		// Not connected, so not sent and not kept (requirement 29.6).
+		dropped_while_not_connected
+	};
+
+	inline constexpr std::string_view describe_envelope_send_outcome(envelope_send_outcome outcome)
+	{
+		switch (outcome) {
+			case envelope_send_outcome::handed_to_socket:
+				return "handed_to_socket";
+			case envelope_send_outcome::dropped_while_not_connected:
+				return "dropped_while_not_connected";
+		}
+
+		return "unknown";
+	}
+
 	class TransportClient {
 	public:
 		TransportClient(
@@ -872,9 +992,10 @@ namespace sesh_ai::transport {
 			mark_connected();
 		}
 
-		// Reported by the adapter when an open socket closed, and by the Message
-		// Dispatcher when the server pushed an `error:authentication` envelope ahead of
-		// dropping the socket — that envelope's `payload.code` is the code to pass.
+		// Called by the Network Worker when the adapter reported that an open socket
+		// closed, and when the server pushed an `error:authentication` envelope ahead of
+		// dropping the socket — that envelope's `payload.code` is the code to pass
+		// (requirement 29.5).
 		//
 		// An empty code is a plain drop: the socket went away and the server said
 		// nothing, which classifies as a network failure and backs off (requirements
@@ -938,6 +1059,24 @@ namespace sesh_ai::transport {
 			}
 
 			return std::chrono::duration_cast<std::chrono::milliseconds>(*reconnect_due_at_ - now);
+		}
+
+		// Requirement 29.6, the first of two checks. An envelope is handed to the socket
+		// only while this client is `connected`. While reconnecting or disconnected it
+		// is dropped here and the caller writes one log line naming its type. Nothing is
+		// kept for later: an envelope is not worth replaying into a new session.
+		//
+		// The second check is the socket's own, where the send happens, because the
+		// connection can drop between this call and that one.
+		envelope_send_outcome send_envelope(std::string envelope_type, std::string envelope_text)
+		{
+			if (status_.state != connection_state::connected) {
+				return envelope_send_outcome::dropped_while_not_connected;
+			}
+
+			socket_connection_.send_envelope(std::move(envelope_type), std::move(envelope_text));
+
+			return envelope_send_outcome::handed_to_socket;
 		}
 
 		// The only way out of a hold, and it is named for who performs it.
@@ -1296,19 +1435,27 @@ namespace sesh_ai::transport {
 	// which is the usual shape and the same one ReaperTransportActionInvoker uses for
 	// the REAPER SDK.
 	//
-	// The callbacks it installs report into the TransportClient it is given, which is
-	// why the reference is a constructor argument rather than a setter: a connection
-	// with no reporting target is not constructible.
+	// Everything it reports goes to the `SocketEventReceiver` it is constructed with,
+	// on the library's io thread, and nowhere else. It holds no reference to the
+	// TransportClient: the Network Worker takes each report out of its inbox and makes
+	// the matching TransportClient call itself (requirement 29.1).
+	//
+	// It owns the `io_context` the client runs on (transport/socket_io_executor.h).
+	// `open`, `close`, and `send_envelope` are called on the Network Worker and post
+	// their library work onto the io thread, because `sio::socket::emit` is not safe
+	// anywhere else (task 35.1). `open` blocks the Network Worker while the library's
+	// `connect` waits for the previous connection's loop to end, and, when that
+	// connection's transport is still open, while it is closed first
+	// (transport/socket_io_attempt_start.h).
 	//
 	// The client verifies the server's certificate and host name, through the patch
 	// applied to the library at fetch time and the operating system's trust roots
-	// (decision D7, transport/platform_trust_roots.h). A refusal is reported to
-	// `report_certificate_refusal` as one `describe_certificate_refusal` line, on the
-	// library's io thread, and then reaches the TransportClient as a failure with no
-	// code, which backs off.
+	// (decision D7, transport/platform_trust_roots.h). A refusal is reported as one
+	// `describe_certificate_refusal` line through `certificate_refused`, and then as a
+	// handshake rejection with no code, which backs off.
 	class SocketIoConnection final : public SocketConnection {
 	public:
-		explicit SocketIoConnection(certificate_refusal_reporter report_certificate_refusal);
+		explicit SocketIoConnection(SocketEventReceiver& event_receiver);
 		~SocketIoConnection() override;
 
 		SocketIoConnection(const SocketIoConnection&) = delete;
@@ -1316,26 +1463,18 @@ namespace sesh_ai::transport {
 		SocketIoConnection(SocketIoConnection&&) = delete;
 		SocketIoConnection& operator=(SocketIoConnection&&) = delete;
 
-		// Installs the listeners that report into `client`. Called once, before the
-		// first `open`. Separate from the constructor because the client holds this
-		// connection and the connection reports to the client, and one of the two has
-		// to be constructed first.
-		void report_to(TransportClient& client);
-
 		bool open(const SecureEndpoint& endpoint, const HandshakeAuth& handshake_auth) override;
 
 		void close() override;
 
+		void send_envelope(std::string envelope_type, std::string envelope_text) override;
+
+		// The library's objects and the state only the io thread touches. Defined in
+		// transport_client.cpp, so this header names no library type.
+		struct LibrarySide;
+
 	private:
-		// Declared before the client, which calls it, so it is constructed first.
-		certificate_refusal_reporter report_certificate_refusal_;
-
-		sio::client* client_ = nullptr;
-		TransportClient* transport_client_ = nullptr;
-
-		// The rejection code from the last Socket.IO error packet, which arrives on a
-		// different listener from the failure notification. See transport_client.cpp.
-		std::string last_server_rejection_code_;
+		std::unique_ptr<LibrarySide> library_side_;
 	};
 
 }

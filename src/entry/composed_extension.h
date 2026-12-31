@@ -22,7 +22,7 @@
 // swell defines `min` and `max` as function-like macros and any header parsed after it
 // that calls `std::min` is mis-parsed. The ordering that avoids that is already
 // load-bearing in `plugin_entry.cpp` and documented there; an abstract handle keeps the
-// surface it has to get right to five functions instead of a graph.
+// surface it has to get right to a handful of functions instead of a graph.
 //
 // It also keeps the construction order in one place. The graph's reference topology has
 // a documented backward edge in it and a documented lifetime constraint against the
@@ -33,8 +33,8 @@
 //
 // The queue pair, the timer registration, the log, and REAPER's registrations all stay
 // the plugin entry's: they are what requirement 1.2's teardown order is *about*, and the
-// order is `plugin_entry.h`'s subject. The graph is handed the outbound queue by
-// reference and never the pair.
+// order is `plugin_entry.h`'s subject. The graph is handed each queue by reference and
+// never the pair.
 //
 // Nor the panel window or the browser. `make_panel_browser_creator`
 // (`entry/panel_browser_creator.h`) takes the UI Host and the deferred browser host,
@@ -42,20 +42,31 @@
 // plugin entry installs the creator over the two references below, with the directory
 // it found beside the binary (`entry/panel_asset_directory.h`), and owns the window
 // the creator is later handed (`entry/dockable_panel.h`).
+//
+// It does own the Network Worker (task 45.2): its inbox, its thread, and everything the
+// thread calls into (`entry/network_worker_composition.h`). The plugin entry starts it
+// at load and stops it at teardown step two through the calls below, and never names a
+// network type.
 
 #ifndef SESH_AI_ENTRY_COMPOSED_EXTENSION_H
 #define SESH_AI_ENTRY_COMPOSED_EXTENSION_H
 
 #include <functional>
 #include <memory>
+#include <string>
+#include <string_view>
 
 #include <context/project_context_builder.h>
+#include <context/project_context_snapshot_request.h>
 #include <entry/extension_composition.h>
+#include <entry/extension_log.h>
+#include <entry/extension_settings.h>
 #include <transport/envelope.h>
 #include <transport/message_dispatcher.h>
 #include <transport/queue_pair.h>
 #include <ui/bridge_publishers.h>
 #include <ui/deferred_browser_host.h>
+#include <ui/main_thread_sign_in.h>
 #include <ui/ui_host.h>
 
 // Defined by the SDK as `typedef struct reaper_plugin_info_t { ... }
@@ -80,7 +91,7 @@ namespace sesh_ai::entry {
 	using ReaperProjectContextBuilder =
 		context::ProjectContextBuilder<nlohmann::json, transport::OutboundEnvelope>;
 
-	// The composed graph, behind the five things the plugin entry does with it.
+	// The composed graph, behind the things the plugin entry does with it.
 	//
 	// Abstract with one implementation, rather than the graph returned by value, for the
 	// reasons in the file comment. Each accessor is one the entry point calls exactly
@@ -114,6 +125,33 @@ namespace sesh_ai::entry {
 		// request: on connect, and on the tick's debounced project-change poll.
 		virtual ReaperProjectContextBuilder& project_context_builder() = 0;
 
+		// The flag the Transport Client sets on connect, for the tick's requested work
+		// (`context::publish_requested_project_context_snapshot`, requirement 29.7).
+		virtual context::ProjectContextSnapshotRequestFlag& project_context_snapshot_request() = 0;
+
+		// The main thread's end of sign-in, for the panel browser's sign-in hooks:
+		// presence, intercepted redirects, and the application page loading.
+		virtual ui::MainThreadSignIn& main_thread_sign_in() = 0;
+
+		// `MainThreadDispatcher::OutboundEnvelopeSender`'s slot: posts each envelope to
+		// the Network Worker inbox, which outlives the dispatcher (task 44.2).
+		virtual std::function<void(transport::OutboundEnvelope)> outbound_envelope_sender() = 0;
+
+		// Load, after the registrations are taken. Starts the Network Worker's thread,
+		// which waits for a sign-in and does not connect. False when there is no worker
+		// to start (the server host setting was missing or invalid) or the thread could
+		// not be created, both of which have already been logged.
+		virtual bool start_network_worker() = 0;
+
+		// Teardown step two: cancel any token exchange, close the Socket.IO connection,
+		// and join the thread. True when the worker is stopped, including when there was
+		// none. Idempotent.
+		virtual bool stop_network_worker() = 0;
+
+		// The CEF Token Endpoint's two marks, around CEF's lifetime. Main thread.
+		virtual void note_cef_initialized() = 0;
+		virtual void note_cef_shutting_down() = 0;
+
 		// The 42 minus what registered, and anything that was refused. Read once at
 		// load and written down — a known gap beats a producer discovering it one
 		// unknown-tool error at a time.
@@ -128,10 +166,14 @@ namespace sesh_ai::entry {
 		ComposedExtension() = default;
 	};
 
+	// Where a line from the network side goes, with its severity. Called on the Network
+	// Worker, so it must be safe from any thread; `ExtensionLog` is not.
+	using NetworkThreadLogWriter = std::function<void(LogSeverity severity, std::string_view line)>;
+
 	// What the graph is built over, from the plugin entry's side.
 	//
-	// Three things, because everything else the graph needs is a REAPER-backed adapter it
-	// constructs itself from `plugin_info`.
+	// Everything else the graph needs is a REAPER-backed adapter it constructs itself
+	// from `plugin_info`, or a network-side component it constructs from the settings.
 	struct ComposedExtensionDependencies {
 		// The pointer REAPER passed to `ReaperPluginEntry`. Valid for the lifetime of
 		// the loaded extension, which outlives the graph. Null is accepted and produces
@@ -142,17 +184,40 @@ namespace sesh_ai::entry {
 		// The network thread's half of the `QueuePair`, owned by the plugin entry.
 		//
 		// Must outlive every use of the graph, which is a narrower claim than "must
-		// outlive the graph": requirement 1.2 destroys the queues at teardown step two
-		// and shuts down CEF at step three, so the graph's reference is dead for the
+		// outlive the graph": requirement 1.2 destroys the queues at teardown step three
+		// and shuts down CEF at step four, so the graph's reference is dead for the
 		// width of one step. Nothing reads it there — the timer was unregistered at step
-		// one, so the only writer is gone — and `plugin_entry.cpp` records that at the
-		// step itself.
+		// one and the Network Worker joined at step two, so every writer is gone — and
+		// `plugin_entry.cpp` records that at the step itself.
 		transport::ConcurrentQueue<transport::OutboundEnvelope>* outbound_queue = nullptr;
 
 		// `MainThreadDispatcher::request_ui_state_publication`, which is documented safe
 		// from any thread. The Transport Client presents a connection status from the
 		// network thread and this is how the publish reaches the tick.
 		ui::UiStatePublicationRequest request_ui_state_publication;
+
+		// The other half of the `QueuePair`, which the Network Worker pushes validated
+		// inbound envelopes onto. Same lifetime argument as `outbound_queue`: the worker
+		// is joined at teardown step two, before the queues go at step three. Null means
+		// no Network Worker is constructed.
+		transport::ConcurrentQueue<transport::InboundEnvelope>* inbound_queue = nullptr;
+
+		// The Extension Settings, resolved once at load by the plugin entry (task 38).
+		// The problem list gates sign-in on both threads (requirement 28.5).
+		ResolvedExtensionSettings settings;
+
+		// `sesh_ai_schemas/` beside the binary, or empty when it was not found there
+		// (`entry/schema_bundle_directory.h`). Loaded once, here.
+		std::string schema_directory;
+
+		// Lines written on the main thread at load and from the tick: `ExtensionLog`.
+		// The first is for something that did not work, the second for routine lines.
+		// An empty information writer sends routine lines to the first.
+		ui::BridgeLogLineWriter write_main_thread_log_line;
+		ui::BridgeLogLineWriter write_main_thread_information_line;
+
+		// Lines written on the Network Worker. See `NetworkThreadLogWriter`.
+		NetworkThreadLogWriter write_network_thread_log_line;
 	};
 
 	// Builds the whole graph, bound to nlohmann/json and the REAPER C API.
@@ -160,7 +225,9 @@ namespace sesh_ai::entry {
 	// Null for `outbound_queue` is the one refusal: every one of the seven destinations
 	// either pushes onto it or holds it, so a graph without it could be constructed and
 	// could not answer anything. A null `plugin_info` is not a refusal — see the field's
-	// comment.
+	// comment. Nor is a null `inbound_queue` or a settings problem: the graph is built
+	// without a Network Worker when there is no queue for it or no server host to
+	// connect to, and the panel still shows the settings problems.
 	//
 	// Defined in `entry/extension_composition.cpp`.
 	std::unique_ptr<ComposedExtension> compose_extension(

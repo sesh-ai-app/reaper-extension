@@ -1,0 +1,61 @@
+/*
+ * The transcript. A producer's prompt is a bordered surface in IBM Plex Mono, as it was
+ * typed; a response sits on the background in Inter behind a thin eggplant rule, which is
+ * how the two read apart at a glance without either competing for color (guide section 3).
+ * Author and time are subdued metadata; the time is a technical value, so it is mono.
+ */
+
+.conversation-history {
+	display: flex;
+	flex-direction: column;
+	gap: 0.75rem;
+	padding: 0;
+	list-style: none;
+}
+
+.conversation-history--empty {
+	max-width: 60ch;
+	color: var(--sesh-text-muted);
+}
+
+.conversation-history__message {
+	display: flex;
+	flex-direction: column;
+	gap: 0.25rem;
+	min-width: 0;
+}
+
+.conversation-history__message-header,
+.streaming-response__header {
+	display: flex;
+	align-items: baseline;
+	gap: 0.5rem;
+	color: var(--sesh-text-muted);
+	font-size: 0.75rem;
+}
+
+.conversation-history__author,
+.streaming-response__author {
+	font-weight: 600;
+}
+
+.conversation-history__message-header time {
+	font-family: var(--sesh-font-mono);
+}
+
+.conversation-history__producer-text {
+	padding: 0.4375rem 0.625rem;
+	border: 1px solid var(--sesh-border);
+	border-radius: 6px;
+	background: var(--sesh-surface);
+	font-family: var(--sesh-font-mono);
+	white-space: pre-wrap;
+	overflow-wrap: anywhere;
+}
+
+.conversation-history__message--assistant > .markdown-content,
+.streaming-response > .markdown-content,
+.streaming-response__awaiting-text {
+	padding-left: 0.625rem;
+	border-left: 2px solid var(--sesh-eggplant);
+}

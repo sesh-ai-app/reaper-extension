@@ -42,6 +42,7 @@
 #include <ui/ui_host.h>
 
 #include "../context/project_context_test_doubles.h"
+#include "../ui/main_thread_sign_in_test_doubles.h"
 
 namespace sesh_ai_tests
 {
@@ -1008,7 +1009,9 @@ namespace sesh_ai_tests
 				tool_call_codec(),
 				stub_tool_payload_codecs(gaps),
 				read_bridge_message(),
-				[](const StubJson&) { return std::string{"{\"fileName\":\"generated.lua\"}"}; }
+				[](const StubJson&) { return std::string{"{\"fileName\":\"generated.lua\"}"}; },
+				sign_in_dependencies(),
+				[this](std::string_view line) { diagnostic_lines_.emplace_back(line); }
 			};
 
 			graph_ = std::make_unique<Graph>(
@@ -1063,6 +1066,25 @@ namespace sesh_ai_tests
 				.forwarded;
 		}
 
+		// The begin sign-in commands the main thread's gate posted, and its log lines.
+		std::size_t begin_sign_in_posts() const { return begin_sign_in_posts_; }
+		const std::vector<std::string>& sign_in_log_lines() const { return sign_in_log_lines_; }
+
+		// The graph's routine diagnostic lines: tool calls, confirmations, errors, and
+		// ignored stream envelopes.
+		const std::vector<std::string>& diagnostic_lines() const { return diagnostic_lines_; }
+
+		bool any_diagnostic_line_mentions(std::string_view text) const
+		{
+			for (const std::string& line : diagnostic_lines_) {
+				if (line.find(text) != std::string::npos) {
+					return true;
+				}
+			}
+
+			return false;
+		}
+
 		// Makes every tool call resolve a name pattern against an empty project, which
 		// the Object Resolver refuses with `unresolved_track_selector`. The refusal is
 		// the executor's own, through the real path — which is what makes the schema
@@ -1070,6 +1092,18 @@ namespace sesh_ai_tests
 		void refuse_every_tool_call() { refuse_targets_ = true; }
 
 	private:
+		// The main thread's sign-in seams, recording. No setting problem.
+		sesh_ai::ui::MainThreadSignInDependencies sign_in_dependencies()
+		{
+			sesh_ai::ui::MainThreadSignInDependencies dependencies;
+
+			dependencies.bridge_payload_validator = &bridge_payload_validator_;
+			dependencies.post_begin_sign_in = [this] { ++begin_sign_in_posts_; };
+			dependencies.write_log_line = [this](std::string_view line) { sign_in_log_lines_.emplace_back(line); };
+
+			return dependencies;
+		}
+
 		Graph::ToolCallCodec tool_call_codec()
 		{
 			Graph::ToolCallCodec codec;
@@ -1217,6 +1251,11 @@ namespace sesh_ai_tests
 		StubTransportActionInvoker transport_actions_;
 
 		RecordingBrowserHost browser_host_;
+
+		sesh_ai::tests::TextBridgePayloadValidator bridge_payload_validator_;
+		std::size_t begin_sign_in_posts_ = 0;
+		std::vector<std::string> sign_in_log_lines_;
+		std::vector<std::string> diagnostic_lines_;
 
 		std::size_t ui_state_publication_requests_ = 0;
 		bool refuse_targets_ = false;

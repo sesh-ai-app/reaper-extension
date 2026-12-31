@@ -102,6 +102,40 @@ TEST_CASE("the authorization URL carries exactly the seven closed parameters", "
 	REQUIRE(url.find("prompt") == std::string::npos);
 }
 
+TEST_CASE("a remembered email is added as one percent-encoded login_hint after the seven", "[auth][authorization][remembered_email]")
+{
+	// Requirement 17.16. The hint follows the seven closed parameters and adds nothing that
+	// narrows the sign-in methods (17.3).
+	const std::string url = build_authorization_url(
+		test_configuration(), "CHALLENGE", "NONCE", "first.last+sesh@example.co.uk");
+
+	const auto parameters = query_parameters(url);
+	const auto expected_names = authorization_url_parameter_names();
+
+	REQUIRE(parameters.size() == expected_names.size() + 1);
+
+	for (std::size_t index = 0; index < expected_names.size(); ++index)
+	{
+		REQUIRE(parameters[index].first == std::string{expected_names[index]});
+	}
+
+	REQUIRE(parameters.back().first == sesh_ai::auth::login_hint_parameter_name);
+	REQUIRE(parameters.back().second == "first.last%2Bsesh%40example.co.uk");
+	REQUIRE(percent_decode_component(parameters.back().second) == "first.last+sesh@example.co.uk");
+
+	REQUIRE(url.find("identity_provider") == std::string::npos);
+	REQUIRE(url.find("idp_identifier") == std::string::npos);
+	REQUIRE(url.find("prompt") == std::string::npos);
+}
+
+TEST_CASE("an empty login hint adds no login_hint parameter", "[auth][authorization][remembered_email]")
+{
+	const std::string url = build_authorization_url(test_configuration(), "CHALLENGE", "NONCE", "");
+
+	REQUIRE(url == build_authorization_url(test_configuration(), "CHALLENGE", "NONCE"));
+	REQUIRE(url.find("login_hint") == std::string::npos);
+}
+
 TEST_CASE("the authorization URL requests a code with an S256 challenge", "[auth][authorization]")
 {
 	const cognito_configuration configuration = test_configuration();
@@ -204,6 +238,138 @@ TEST_CASE("a redirect is recognised only at the configured URI", "[auth][authori
 
 	// An unconfigured redirect URI matches nothing, rather than matching everything.
 	REQUIRE_FALSE(parse_redirect_url(redirect_uri, "").matches_redirect_uri);
+	REQUIRE_FALSE(parse_redirect_url("", redirect_uri).matches_redirect_uri);
+	REQUIRE_FALSE(parse_redirect_url("not a url", "not a url").matches_redirect_uri);
+}
+
+// The cases below are decision D8: the match compares scheme, host, port, and path
+// (requirement 17.8) rather than the text before the query. CEF reports canonical URLs and
+// the configured redirect URI is whatever was typed, so each of these is a form the two can
+// legitimately differ in, or a difference that must still refuse.
+
+TEST_CASE("a redirect matches whatever the case of its scheme and host", "[auth][authorization]")
+{
+	REQUIRE(parse_redirect_url(
+		"https://extension.example.invalid/signed-in?code=abc",
+		"HTTPS://Extension.Example.Invalid/signed-in").matches_redirect_uri);
+	REQUIRE(parse_redirect_url(
+		"HtTpS://EXTENSION.example.INVALID/signed-in?code=abc",
+		"https://extension.example.invalid/signed-in").matches_redirect_uri);
+}
+
+TEST_CASE("an omitted port stands for the scheme's default", "[auth][authorization]")
+{
+	REQUIRE(parse_redirect_url(
+		"https://extension.example.invalid/signed-in?code=abc",
+		"https://extension.example.invalid:443/signed-in").matches_redirect_uri);
+	REQUIRE(parse_redirect_url(
+		"https://extension.example.invalid:443/signed-in?code=abc",
+		"https://extension.example.invalid/signed-in").matches_redirect_uri);
+	REQUIRE(parse_redirect_url(
+		"http://localhost/signed-in?code=abc",
+		"http://localhost:80/signed-in").matches_redirect_uri);
+	REQUIRE(parse_redirect_url(
+		"http://localhost:80/signed-in?code=abc",
+		"http://localhost/signed-in").matches_redirect_uri);
+
+	// The default belongs to the scheme: `:80` is not the default for https.
+	REQUIRE_FALSE(parse_redirect_url(
+		"https://extension.example.invalid:80/signed-in?code=abc",
+		"https://extension.example.invalid/signed-in").matches_redirect_uri);
+}
+
+TEST_CASE("a redirect on a different port does not match", "[auth][authorization]")
+{
+	REQUIRE_FALSE(parse_redirect_url(
+		"https://extension.example.invalid:8443/signed-in?code=abc",
+		"https://extension.example.invalid/signed-in").matches_redirect_uri);
+	REQUIRE_FALSE(parse_redirect_url(
+		"http://localhost:53683/signed-in?code=abc",
+		"http://localhost:53682/signed-in").matches_redirect_uri);
+	REQUIRE_FALSE(parse_redirect_url(
+		"http://localhost/signed-in?code=abc",
+		"http://localhost:53682/signed-in").matches_redirect_uri);
+	REQUIRE(parse_redirect_url(
+		"http://localhost:53682/signed-in?code=abc",
+		"http://localhost:53682/signed-in").matches_redirect_uri);
+}
+
+TEST_CASE("one trailing slash is tolerated and no more", "[auth][authorization]")
+{
+	REQUIRE(parse_redirect_url(
+		"https://extension.example.invalid/signed-in/?code=abc",
+		"https://extension.example.invalid/signed-in").matches_redirect_uri);
+	REQUIRE(parse_redirect_url(
+		"https://extension.example.invalid/signed-in?code=abc",
+		"https://extension.example.invalid/signed-in/").matches_redirect_uri);
+
+	// A browser adds a slash to a bare origin.
+	REQUIRE(parse_redirect_url(
+		"https://extension.example.invalid/?code=abc",
+		"https://extension.example.invalid").matches_redirect_uri);
+
+	REQUIRE_FALSE(parse_redirect_url(
+		"https://extension.example.invalid/signed-in//?code=abc",
+		"https://extension.example.invalid/signed-in").matches_redirect_uri);
+}
+
+TEST_CASE("the path is compared with its case", "[auth][authorization]")
+{
+	REQUIRE_FALSE(parse_redirect_url(
+		"https://extension.example.invalid/Signed-In?code=abc",
+		"https://extension.example.invalid/signed-in").matches_redirect_uri);
+}
+
+TEST_CASE("the path is compared without percent-decoding", "[auth][authorization]")
+{
+	// Cognito compares redirect URIs exactly, so a looser match here would accept a URL
+	// Cognito would never send.
+	REQUIRE_FALSE(parse_redirect_url(
+		"https://extension.example.invalid/signed%2Din?code=abc",
+		"https://extension.example.invalid/signed-in").matches_redirect_uri);
+	REQUIRE_FALSE(parse_redirect_url(
+		"https://extension.example.invalid/auth%2Fcallback?code=abc",
+		"https://extension.example.invalid/auth/callback").matches_redirect_uri);
+	REQUIRE(parse_redirect_url(
+		"https://extension.example.invalid/signed%2Din?code=abc",
+		"https://extension.example.invalid/signed%2Din").matches_redirect_uri);
+}
+
+TEST_CASE("the query string and fragment take no part in the match", "[auth][authorization]")
+{
+	const std::string redirect_uri = "https://extension.example.invalid/signed-in";
+
+	REQUIRE(parse_redirect_url(redirect_uri + "?", redirect_uri).matches_redirect_uri);
+	REQUIRE(parse_redirect_url(redirect_uri + "#", redirect_uri).matches_redirect_uri);
+	REQUIRE(parse_redirect_url(redirect_uri + "#anything/at/all", redirect_uri).matches_redirect_uri);
+	REQUIRE(parse_redirect_url(
+		redirect_uri + "?code=abc&state=def#section?x=/elsewhere", redirect_uri).matches_redirect_uri);
+
+	// A `/` inside the query is not part of the path.
+	REQUIRE(parse_redirect_url(
+		redirect_uri + "?next=/somewhere/else", redirect_uri).matches_redirect_uri);
+}
+
+TEST_CASE("userinfo or a different host does not match", "[auth][authorization]")
+{
+	const std::string redirect_uri = "https://extension.example.invalid/signed-in";
+
+	// With userinfo the request goes to the host after `@`, so these are requests to
+	// `attacker.example.invalid` and to the right host with credentials nobody configured.
+	REQUIRE_FALSE(parse_redirect_url(
+		"https://extension.example.invalid@attacker.example.invalid/signed-in?code=abc",
+		redirect_uri).matches_redirect_uri);
+	REQUIRE_FALSE(parse_redirect_url(
+		"https://user:password@extension.example.invalid/signed-in?code=abc",
+		redirect_uri).matches_redirect_uri);
+
+	REQUIRE_FALSE(parse_redirect_url(
+		"https://attacker.example.invalid/signed-in?code=abc", redirect_uri).matches_redirect_uri);
+	REQUIRE_FALSE(parse_redirect_url(
+		"https://extension.example.invalid.attacker.example/signed-in?code=abc",
+		redirect_uri).matches_redirect_uri);
+	REQUIRE_FALSE(parse_redirect_url(
+		"https://sub.extension.example.invalid/signed-in?code=abc", redirect_uri).matches_redirect_uri);
 }
 
 TEST_CASE("a redirect's parameters are read and decoded", "[auth][authorization]")
@@ -328,8 +494,8 @@ TEST_CASE("configuration validation insists on TLS", "[auth][authorization]")
 TEST_CASE("a redirect URI carrying its own query is refused", "[auth][authorization]")
 {
 	// The authorization response appends `?code=...`, so a redirect URI that already has a
-	// query would produce a URL with two of them, and the parser's base comparison would
-	// never match.
+	// query would produce a URL with two `?`, whose parameters Cognito and the parser could
+	// read differently.
 	cognito_configuration configuration = test_configuration();
 
 	configuration.redirect_uri = "https://extension.example.invalid/signed-in?already=here";

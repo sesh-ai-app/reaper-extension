@@ -1,7 +1,7 @@
 // The Schema Validator: which bundled schema governs which payload, and the seam
 // that checks one against the other.
 //
-// `schemas/` holds 65 files. Which of them applies to a given payload is not a
+// `schemas/` holds 67 files. Which of them applies to a given payload is not a
 // detail of the validation library — it is the protocol contract, and getting it
 // wrong is the failure mode requirement 4.4 exists to prevent. So the mapping is
 // the substance of this header and the validating is a seam behind it.
@@ -14,7 +14,7 @@
 //    than arriving at the server as a validation rejection in the middle of a
 //    producer's turn.
 // 2. **Inbound payloads are validated when their envelope type has a bundled
-//    schema** (requirement 4.2). Of the 65 files, 17 are envelope and message
+//    schema** (requirement 4.2). Of the 67 files, 17 are envelope and message
 //    payload schemas; nine of those are bound to an inbound envelope type below. An
 //    inbound type with no bundled schema is dispatched on its type and read
 //    defensively — see the Stream Presenter and the Transport Handler for what
@@ -32,7 +32,7 @@
 //    steering names. The 42 tool *output* schemas are bundled and are validated,
 //    because the extension produces those payloads and nobody checked them earlier.
 //
-// The remaining six files are the CEF bridge view models, which are not envelope
+// The remaining eight files are the CEF bridge view models, which are not envelope
 // types at all and so bind to nothing here. They are listed, below the tool output
 // bindings, only so that this file remains the complete account of the bundle — see
 // `bridge_message_schema_paths`.
@@ -79,10 +79,10 @@ namespace sesh_ai::transport {
 	// How many files the bundle holds, and how they divide. Spelled here so the
 	// suite can check the tables below against the bundle's own totals rather than
 	// against a number in a comment.
-	inline constexpr std::size_t bundled_schema_file_count = 65;
+	inline constexpr std::size_t bundled_schema_file_count = 67;
 	inline constexpr std::size_t bundled_envelope_and_message_schema_count = 17;
 	inline constexpr std::size_t bundled_tool_output_schema_count = 42;
-	inline constexpr std::size_t bundled_bridge_message_schema_count = 6;
+	inline constexpr std::size_t bundled_bridge_message_schema_count = 8;
 
 	// The envelope wrapper itself. Validated in both directions: it is what enforces
 	// the `namespace:action` type pattern, that `payload` is an object, and that no
@@ -166,8 +166,9 @@ namespace sesh_ai::transport {
 		{"confirm:reject", confirm_decision_schema_path}
 	}};
 
-	// The six view models that cross the CEF bridge (design "The CEF bridge
-	// contract").
+	// The eight `bridge-messages/` schemas that cross the CEF bridge (design "The CEF
+	// bridge contract"): seven view models the C++ sends, and the `panel:sign_in`
+	// request the panel sends back.
 	//
 	// Not envelope types, so they are not bindings and nothing here selects one by
 	// type — `ui/ui_host.h` owns the name-to-schema mapping, because it owns the
@@ -187,6 +188,8 @@ namespace sesh_ai::transport {
 			"bridge-messages/confirmation-pending.schema.json",
 			"bridge-messages/confirmation-resolved.schema.json",
 			"bridge-messages/connection-state.schema.json",
+			"bridge-messages/panel-sign-in.schema.json",
+			"bridge-messages/sign-in-state.schema.json",
 			"bridge-messages/stream-error.schema.json",
 			"bridge-messages/stream-ingest.schema.json"
 		};
@@ -542,7 +545,7 @@ namespace sesh_ai::transport {
 		std::vector<std::string> errors;
 	};
 
-	// The real validator: the 65 vendored files, compiled once, validated against by
+	// The real validator: the 67 vendored files, compiled once, validated against by
 	// path.
 	//
 	// Loads eagerly. Every file in the bundle stands alone — the bundler resolves
@@ -556,7 +559,7 @@ namespace sesh_ai::transport {
 	// surfaces: a bundle the extension cannot read should say so at startup, not
 	// halfway through a producer's first turn.
 	//
-	// No digest verification. `cmake/VerifySchemaBundle.cmake` hashes all 65 files on
+	// No digest verification. `cmake/VerifySchemaBundle.cmake` hashes all 67 files on
 	// every build and fails the build on a mismatch, and requirement 4.6 is explicit
 	// that this is a build step and never a runtime condition. Re-hashing here would
 	// add a startup cost for a check that has already passed, and would make a
