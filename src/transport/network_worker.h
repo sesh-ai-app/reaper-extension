@@ -163,13 +163,25 @@ namespace sesh_ai::transport {
 	}
 
 	// The line for an outbound envelope that failed validation and was not emitted
-	// (requirement 29.4). Names the type and the failure.
-	inline std::string describe_outbound_envelope_not_emitted(const OutboundEncodeOutcome& outcome)
+	// (requirement 29.4). Names the type, the `requestId` it answered when it had one
+	// — so a refused tool result can be matched to the call the server is still
+	// waiting on — and the failure.
+	inline std::string describe_outbound_envelope_not_emitted(
+		const OutboundEncodeOutcome& outcome,
+		std::string_view request_id = {})
 	{
 		std::string line{"Did not send an outbound "};
 
 		line.append(outcome.envelope_type);
-		line.append(" envelope: ");
+		line.append(" envelope");
+
+		if (!request_id.empty()) {
+			line.append(" (requestId ");
+			line.append(request_id);
+			line.append(")");
+		}
+
+		line.append(": ");
 		line.append(
 			outcome.failure_reason.has_value()
 				? describe_outbound_encode_failure(*outcome.failure_reason)
@@ -702,7 +714,7 @@ namespace sesh_ai::transport {
 			OutboundEncodeOutcome encoded = envelope_codec_.encode_outbound(envelope);
 
 			if (!encoded.accepted) {
-				write_log(describe_outbound_envelope_not_emitted(encoded));
+				write_log(describe_outbound_envelope_not_emitted(encoded, envelope.request_id));
 
 				return;
 			}

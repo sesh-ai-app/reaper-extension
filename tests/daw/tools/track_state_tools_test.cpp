@@ -576,6 +576,9 @@ namespace
 		std::size_t action_count = 0;
 		std::size_t aliases_learned_count = 0;
 		bool carries_project_saved = false;
+
+		// `list_tracks` only: which tracks the result reported, in its order.
+		std::vector<std::string> reported_track_guids;
 	};
 
 	using test_registry = tool_handler_registry<test_payload>;
@@ -614,17 +617,25 @@ namespace
 				"set_track_state",
 				result.actions.size(),
 				result.aliases_learned.size(),
-				result.project_saved.has_value()};
+				result.project_saved.has_value(),
+				{}};
 		}
 
 		test_payload operator()(const list_tracks_result& result) const
 		{
-			return test_payload{"list_tracks", result.tracks.size(), 0, false};
+			test_payload payload{"list_tracks", result.tracks.size(), 0, false, {}};
+
+			for (const reported_track_state& track : result.tracks)
+			{
+				payload.reported_track_guids.push_back(track.guid);
+			}
+
+			return payload;
 		}
 
 		test_payload operator()(const project_summary_result& result) const
 		{
-			return test_payload{"get_project_summary " + result.project_name, 0, 0, false};
+			return test_payload{"get_project_summary " + result.project_name, 0, 0, false, {}};
 		}
 	};
 
@@ -1813,4 +1824,393 @@ TEST_CASE("input the handler cannot read is reported rather than crashed on", "[
 
 	REQUIRE(partial != nullptr);
 	require_every_failure_carries_a_reason(partial->actions);
+}
+
+// ---------------------------------------------------------------------------
+// Name patterns, resolved by the Object Resolver before either handler runs
+//
+// `set_track_state` and `list_tracks` take the general `trackSelector`, so a name
+// pattern reaches them the way it reaches every other track-addressing tool: the Tool
+// Executor resolves it (name, then learned alias, then structural role — requirement
+// 7.2) and the handler takes resolved target `n` as selector `n`'s track. These cases
+// drive the real executor and the real resolver, with a request reader that leaves each
+// pattern's GUID slot empty exactly as `tool_request_readers.h` does, so a GUID that
+// reaches REAPER can only have come from resolution.
+// ---------------------------------------------------------------------------
+
+namespace
+{
+	using sesh_ai::daw::TrackGuidSelector;
+	using sesh_ai::daw::TrackNamePatternSelector;
+	using sesh_ai::daw::TrackSelector;
+	using sesh_ai::daw::tool_refusal;
+
+	class scripted_track_list final : public TrackListSource
+	{
+	public:
+		explicit scripted_track_list(std::vector<ResolvableTrack> tracks)
+			: tracks_{std::move(tracks)}
+		{
+		}
+
+		std::vector<ResolvableTrack> tracks_in_project_order() const override { return tracks_; }
+
+	private:
+		std::vector<ResolvableTrack> tracks_;
+	};
+
+	class scripted_learned_aliases final : public LearnedAliasLookup
+	{
+	public:
+		std::vector<std::string> learned_aliases_for_track(const ResolvableTrack& track) const override
+		{
+			const auto found = aliases_by_guid.find(track.guid);
+
+			return found == aliases_by_guid.end() ? std::vector<std::string>{} : found->second;
+		}
+
+		std::map<std::string, std::vector<std::string>> aliases_by_guid;
+	};
+
+	// The session every case below resolves against:
+	//
+	//   0  Drums   summing folder parent, the only one, so "summing bus" names it
+	//   1  Kick    taught "bd"
+	//   2  Vox 1
+	//   3  Vox 2   "vox" is contained in both of these, so it is ambiguous
+	std::vector<track_state_reading> resolution_session_tracks()
+	{
+		return {track_of("Drums", 1), track_of("Kick", 2), track_of("Vox 1", 3), track_of("Vox 2", 4)};
+	}
+
+	std::vector<ResolvableTrack> resolvable_session(const std::vector<track_state_reading>& tracks)
+	{
+		std::vector<ResolvableTrack> resolvable;
+
+		for (std::size_t index = 0; index < tracks.size(); ++index)
+		{
+			ResolvableTrack track;
+			track.guid = tracks[index].guid;
+			track.name = tracks[index].name;
+			track.project_index = static_cast<int>(index);
+			track.structural_role = index == 0
+				? StructuralRole::summing_folder_parent
+				: StructuralRole::normal;
+
+			resolvable.push_back(std::move(track));
+		}
+
+		return resolvable;
+	}
+
+	TrackSelector by_pattern(std::string pattern)
+	{
+		return TrackSelector{TrackNamePatternSelector{std::move(pattern)}};
+	}
+
+	TrackSelector by_guid(std::string guid)
+	{
+		return TrackSelector{TrackGuidSelector{std::move(guid)}};
+	}
+
+	// What `read_set_track_state_fields` produces for one entry addressed by pattern:
+	// the change, with the track's GUID slot left for resolution to fill.
+	track_state_change muting_change_with_empty_slot()
+	{
+		track_state_change change;
+		change.muted = true;
+
+		return change;
+	}
+
+	// The executor, the resolver's two sources, and the three tools, wired the way the
+	// composition root wires them.
+	struct resolution_harness
+	{
+		explicit resolution_harness(test_request_reader configured_reader)
+			: tracks{resolution_session_tracks()},
+			project{tracks},
+			storage{tracks.size()},
+			store{storage},
+			reader{std::move(configured_reader)},
+			undo{stack},
+			track_list{resolvable_session(tracks)},
+			executor{registry, undo, track_list, aliases}
+		{
+			aliases.aliases_by_guid[guid_for(2)] = {"bd"};
+
+			registered = every_track_state_tool_registered(register_track_state_tools(
+				registry,
+				project,
+				store,
+				handler_aliases,
+				reader,
+				test_result_writer{}));
+
+			undo.begin_turn();
+		}
+
+		dispatch_outcome<test_payload> dispatch(
+			std::string_view tool_name,
+			std::vector<TrackSelector> selectors)
+		{
+			call.tool_name = std::string{tool_name};
+			call.validated_input = &input;
+			call.track_selectors = std::move(selectors);
+
+			return executor.execute(call);
+		}
+
+		std::vector<std::string> written_track_guids() const
+		{
+			std::vector<std::string> guids;
+
+			for (const recorded_write& write : project.writes)
+			{
+				guids.push_back(write.track_guid);
+			}
+
+			return guids;
+		}
+
+		std::vector<track_state_reading> tracks;
+		scripted_project project;
+		fake_alias_storage storage;
+		AliasStore store;
+		no_learned_aliases handler_aliases;
+		test_request_reader reader;
+		test_registry registry;
+		scripted_undo_stack stack;
+		undo_manager undo;
+		scripted_track_list track_list;
+		scripted_learned_aliases aliases;
+		tool_executor_of<test_payload> executor;
+		test_payload input;
+		tool_call<test_payload> call;
+		bool registered = false;
+	};
+
+	const tool_success<test_payload>* success_of(const dispatch_outcome<test_payload>& outcome)
+	{
+		const auto* const result = std::get_if<tool_result<test_payload>>(&outcome);
+
+		return result == nullptr ? nullptr : std::get_if<tool_success<test_payload>>(result);
+	}
+
+	const tool_refusal* refusal_of(const dispatch_outcome<test_payload>& outcome)
+	{
+		const auto* const result = std::get_if<tool_result<test_payload>>(&outcome);
+
+		return result == nullptr ? nullptr : std::get_if<tool_refusal>(result);
+	}
+
+	std::vector<std::string> blocking_guids(const tool_refusal& refusal)
+	{
+		std::vector<std::string> guids;
+
+		for (const auto& entity : refusal.blocking)
+		{
+			guids.push_back(entity.guid);
+		}
+
+		return guids;
+	}
+
+	test_request_reader set_track_state_reader(std::vector<track_state_change> changes)
+	{
+		test_request_reader reader;
+		reader.set_track_state.changes = std::move(changes);
+
+		return reader;
+	}
+
+	test_request_reader list_tracks_reader(std::vector<std::string> slots)
+	{
+		test_request_reader reader;
+		reader.list_tracks.track_guids = std::move(slots);
+
+		return reader;
+	}
+}
+
+TEST_CASE("set_track_state acts on the track a name pattern resolves to", "[daw][tools][track-state][resolution]")
+{
+	resolution_harness harness{set_track_state_reader({muting_change_with_empty_slot()})};
+
+	REQUIRE(harness.registered);
+
+	SECTION("by exact track name, case folded")
+	{
+		const auto outcome = harness.dispatch(set_track_state_tool_name, {by_pattern("kick")});
+
+		REQUIRE(success_of(outcome) != nullptr);
+		CHECK(harness.written_track_guids() == std::vector<std::string>{guid_for(2)});
+	}
+
+	SECTION("by a learned alias")
+	{
+		const auto outcome = harness.dispatch(set_track_state_tool_name, {by_pattern("bd")});
+
+		REQUIRE(success_of(outcome) != nullptr);
+		CHECK(harness.written_track_guids() == std::vector<std::string>{guid_for(2)});
+	}
+
+	SECTION("by structural role")
+	{
+		const auto outcome = harness.dispatch(set_track_state_tool_name, {by_pattern("summing bus")});
+
+		REQUIRE(success_of(outcome) != nullptr);
+		CHECK(harness.written_track_guids() == std::vector<std::string>{guid_for(1)});
+	}
+}
+
+TEST_CASE("set_track_state maps each resolved target onto its own entry", "[daw][tools][track-state][resolution]")
+{
+	// A GUID entry then a pattern entry. Resolved target `n` is entry `n`'s track, so the
+	// solo lands on Vox 2 and the mute on Kick, never the other way round.
+	track_state_change by_guid_entry;
+	by_guid_entry.track_guid = guid_for(4);
+	by_guid_entry.soloed = true;
+
+	resolution_harness harness{
+		set_track_state_reader({by_guid_entry, muting_change_with_empty_slot()})};
+
+	REQUIRE(harness.registered);
+
+	const auto outcome =
+		harness.dispatch(set_track_state_tool_name, {by_guid(guid_for(4)), by_pattern("bd")});
+	const auto* const success = success_of(outcome);
+
+	REQUIRE(success != nullptr);
+	CHECK(success->fields.action_count == 2);
+	REQUIRE(harness.project.writes.size() == 2);
+	CHECK(harness.project.writes[0].property == "soloed");
+	CHECK(harness.project.writes[0].track_guid == guid_for(4));
+	CHECK(harness.project.writes[1].property == "muted");
+	CHECK(harness.project.writes[1].track_guid == guid_for(2));
+}
+
+TEST_CASE("set_track_state refuses a pattern that is ambiguous or matches nothing, changing nothing", "[daw][tools][track-state][resolution]")
+{
+	// The same whole-call refusal every track-addressing tool gives (requirements 7.3,
+	// 7.4): the Tool Executor stops before the handler, so no entry is applied and no
+	// undo block is opened — including the entry whose GUID was fine.
+	track_state_change by_guid_entry;
+	by_guid_entry.track_guid = guid_for(1);
+	by_guid_entry.muted = true;
+
+	resolution_harness harness{
+		set_track_state_reader({by_guid_entry, muting_change_with_empty_slot()})};
+
+	REQUIRE(harness.registered);
+
+	SECTION("ambiguous: every candidate named with its GUID")
+	{
+		const auto outcome =
+			harness.dispatch(set_track_state_tool_name, {by_guid(guid_for(1)), by_pattern("vox")});
+		const tool_refusal* const refusal = refusal_of(outcome);
+
+		REQUIRE(refusal != nullptr);
+		CHECK(refusal->reason == "ambiguous_track_selector");
+		CHECK(blocking_guids(*refusal) == std::vector<std::string>{guid_for(3), guid_for(4)});
+	}
+
+	SECTION("unmatched")
+	{
+		const auto outcome =
+			harness.dispatch(set_track_state_tool_name, {by_guid(guid_for(1)), by_pattern("kazoo")});
+		const tool_refusal* const refusal = refusal_of(outcome);
+
+		REQUIRE(refusal != nullptr);
+		CHECK(refusal->reason == "unresolved_track_selector");
+	}
+
+	CHECK(harness.project.writes.empty());
+	CHECK(harness.stack.begin_block_call_count == 0);
+}
+
+TEST_CASE("list_tracks reports the track a name pattern resolves to", "[daw][tools][track-state][resolution]")
+{
+	resolution_harness harness{list_tracks_reader({std::string{}})};
+
+	REQUIRE(harness.registered);
+
+	SECTION("by exact track name, which outranks containment")
+	{
+		// "vox" alone would be ambiguous; "vox 2" equals one track's name, and the exact
+		// tier yields before containment is consulted, so "Vox 1" is not a candidate.
+		const auto outcome = harness.dispatch(list_tracks_tool_name, {by_pattern("vox 2")});
+		const auto* const success = success_of(outcome);
+
+		REQUIRE(success != nullptr);
+		CHECK(success->fields.reported_track_guids == std::vector<std::string>{guid_for(4)});
+	}
+
+	SECTION("by a learned alias")
+	{
+		const auto outcome = harness.dispatch(list_tracks_tool_name, {by_pattern("bd")});
+		const auto* const success = success_of(outcome);
+
+		REQUIRE(success != nullptr);
+		CHECK(success->fields.reported_track_guids == std::vector<std::string>{guid_for(2)});
+	}
+
+	SECTION("by structural role")
+	{
+		const auto outcome = harness.dispatch(list_tracks_tool_name, {by_pattern("summing bus")});
+		const auto* const success = success_of(outcome);
+
+		REQUIRE(success != nullptr);
+		CHECK(success->fields.reported_track_guids == std::vector<std::string>{guid_for(1)});
+	}
+}
+
+TEST_CASE("list_tracks reports a mixed filter in the order it was named", "[daw][tools][track-state][resolution]")
+{
+	resolution_harness harness{list_tracks_reader({guid_for(3), std::string{}})};
+
+	REQUIRE(harness.registered);
+
+	const auto outcome =
+		harness.dispatch(list_tracks_tool_name, {by_guid(guid_for(3)), by_pattern("bd")});
+	const auto* const success = success_of(outcome);
+
+	REQUIRE(success != nullptr);
+	CHECK(success->fields.reported_track_guids == std::vector<std::string>{guid_for(3), guid_for(2)});
+}
+
+TEST_CASE("list_tracks refuses a filter entry that is ambiguous or matches nothing", "[daw][tools][track-state][resolution]")
+{
+	// A refusal rather than an empty or shortened list. `list-tracks.schema.json`'s
+	// output says a filtered result holds "only the tracks named, in the order they were
+	// named", so a result missing a named track would read as a complete answer, and an
+	// empty one as a project without the track rather than a pattern nobody could
+	// resolve. `get_routing`'s filter refuses the same way, through the same executor.
+	resolution_harness harness{list_tracks_reader({guid_for(1), std::string{}})};
+
+	REQUIRE(harness.registered);
+
+	SECTION("ambiguous")
+	{
+		const auto outcome =
+			harness.dispatch(list_tracks_tool_name, {by_guid(guid_for(1)), by_pattern("vox")});
+		const tool_refusal* const refusal = refusal_of(outcome);
+
+		REQUIRE(refusal != nullptr);
+		CHECK(refusal->reason == "ambiguous_track_selector");
+		CHECK(blocking_guids(*refusal) == std::vector<std::string>{guid_for(3), guid_for(4)});
+	}
+
+	SECTION("unmatched")
+	{
+		const auto outcome =
+			harness.dispatch(list_tracks_tool_name, {by_guid(guid_for(1)), by_pattern("kazoo")});
+		const tool_refusal* const refusal = refusal_of(outcome);
+
+		REQUIRE(refusal != nullptr);
+		CHECK(refusal->reason == "unresolved_track_selector");
+	}
+
+	// The handler never ran, so the project was never read.
+	CHECK(harness.project.read_call_count == 0);
 }

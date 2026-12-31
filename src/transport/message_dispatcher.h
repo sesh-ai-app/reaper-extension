@@ -325,6 +325,11 @@ namespace sesh_ai::transport {
 		// already named the tool inside the payload — `unknown_tool_error` carries the
 		// name, the `unknown_tool` code, and the sentence a producer reads.
 		bool tool_is_known = true;
+
+		// How the call ended, in a few words for a log line — `ok`, `refused
+		// (<reason>)`, `unknown tool`, `partial (...)`. Codes only, never payload
+		// content. Empty when the router said nothing.
+		std::string result_disposition;
 	};
 
 	// A tool result on its way out, addressed to the call it answers.
@@ -346,7 +351,8 @@ namespace sesh_ai::transport {
 			const InboundEnvelopeType& answered_call,
 			std::string_view tool_name,
 			PayloadType payload,
-			std::string_view result_schema_path
+			std::string_view result_schema_path,
+			std::string_view result_disposition = {}
 		)
 			: type_{build_envelope_type(tool_name)},
 			request_id_{answered_call.request_id},
@@ -355,7 +361,8 @@ namespace sesh_ai::transport {
 			// payload in a one-element array. See "Brace initialization yields arrays" in
 			// the library's FAQ.
 			payload_(std::move(payload)),
-			result_schema_path_{result_schema_path}
+			result_schema_path_{result_schema_path},
+			result_disposition_{result_disposition}
 		{
 		}
 
@@ -375,6 +382,9 @@ namespace sesh_ai::transport {
 		// none.
 		const std::string& result_schema_path() const { return result_schema_path_; }
 
+		// `ToolCallResponse::result_disposition`, carried for the sink's log line.
+		const std::string& result_disposition() const { return result_disposition_; }
+
 	private:
 		static std::string build_envelope_type(std::string_view tool_name)
 		{
@@ -388,6 +398,7 @@ namespace sesh_ai::transport {
 		std::string request_id_;
 		PayloadType payload_;
 		std::string result_schema_path_;
+		std::string result_disposition_;
 	};
 
 	// ---------------------------------------------------------------------------
@@ -659,7 +670,8 @@ namespace sesh_ai::transport {
 				inbound_envelope,
 				outcome.tool_name,
 				std::move(response.payload),
-				response.result_schema_path
+				response.result_schema_path,
+				response.result_disposition
 			};
 
 			outcome.response_sent = tool_results_.send_tool_result(tool_result);

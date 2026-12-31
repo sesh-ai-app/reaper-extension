@@ -14,7 +14,9 @@ import {
 import type { AgentResponseView, StreamErrorView } from '../bridge/payloads';
 import '../i18n';
 import {
+	conversationReducer,
 	initialConversationState,
+	type ConversationAction,
 	type ConversationMessage,
 } from '../state/conversation-reducer';
 import {
@@ -103,6 +105,113 @@ describe('the activity phase', () => {
 		expect(
 			toolActivityPhaseFor(activityInput({ messages: [producerPrompt], streamError })),
 		).toBe('idle');
+	});
+});
+
+describe('the activity phase through a turn that paused for a confirmation', () => {
+	// The bridge messages the panel receives, in order, as the reducer folds them. The views
+	// are what the C++ Stream Presenter publishes: the first leg stopped on `tool_use`, then
+	// the continuation on the same turn under a new message identifier.
+	const pausedFirstLeg: AgentResponseView = {
+		...streamingView, state: 'ended', text: '', appliedDeltaCount: 0, stopReason: 'tool_use',
+	};
+	const continuation: AgentResponseView = {
+		...streamingView, messageId: 'message-2', text: '', appliedDeltaCount: 0,
+	};
+	const agentError: StreamErrorView = {
+		code: 'stream_failed',
+		message: 'Sesh AI could not finish that request.',
+		envelopeType: 'error:agent',
+		validationErrors: '',
+	};
+
+	const throughTheConfirmation: ConversationAction[] = [
+		{
+			kind: 'producerPromptSent', id: 'producer:1', promptText: 'add 3 mono audio tracks', sentAt: 1,
+		},
+		{ kind: 'agentResponsePublished', view: { ...streamingView, text: '' } },
+		{ kind: 'agentResponsePublished', view: pausedFirstLeg },
+		{
+			kind: 'confirmationPending',
+			view: {
+				requestId: 'confirm-1',
+				actionSummary: 'Add three tracks',
+				details: 'Three mono audio tracks',
+				riskLevel: 'low',
+				riskLevelReported: true,
+				confirmationWindowSeconds: 120,
+				descriptionComplete: true,
+			},
+		},
+		{ kind: 'confirmationAnswerSubmitted', requestId: 'confirm-1' },
+		{
+			kind: 'confirmationResolved',
+			view: {
+				requestId: 'confirm-1',
+				resolution: 'approved',
+				answeringClient: 'extension',
+				answeredByThisClient: true,
+				localVerdict: 'approved',
+				contradictsLocalVerdict: false,
+				nothingWasChanged: false,
+			},
+		},
+	];
+
+	function phaseAfter(actions: readonly ConversationAction[]) {
+		const state = actions.reduce(conversationReducer, initialConversationState);
+
+		return { state, phase: toolActivityPhaseFor(state) };
+	}
+
+	it('streams the resumed response and goes idle on its stop', () => {
+		const streaming = phaseAfter([
+			...throughTheConfirmation,
+			{ kind: 'agentResponsePublished', view: continuation },
+			{ kind: 'agentResponsePublished', view: { ...continuation, text: 'Added', appliedDeltaCount: 1 } },
+		]);
+
+		expect(streaming.phase).toBe('streamingResponse');
+		expect(streaming.state.streamingResponse?.messageId).toBe('message-2');
+
+		const stopped = phaseAfter([
+			...throughTheConfirmation,
+			{ kind: 'agentResponsePublished', view: continuation },
+			{
+				kind: 'agentResponsePublished',
+				view: {
+					...continuation, state: 'ended', text: 'Added three tracks.', appliedDeltaCount: 1, stopReason: 'end_turn',
+				},
+			},
+		]);
+
+		expect(stopped.phase).toBe('idle');
+		expect(stopped.state.messages.at(-1)).toMatchObject({ id: 'message-2', text: 'Added three tracks.' });
+	});
+
+	it('shows the error and goes idle when error:agent ends the resumed response', () => {
+		// The presenter ends the open response for the error's turn and publishes it beside
+		// the error, in the same tick.
+		const { state, phase } = phaseAfter([
+			...throughTheConfirmation,
+			{ kind: 'agentResponsePublished', view: continuation },
+			{ kind: 'agentResponsePublished', view: { ...continuation, state: 'ended' } },
+			{ kind: 'streamErrorPublished', view: agentError },
+		]);
+
+		expect(phase).toBe('idle');
+		expect(state.streamError).toStrictEqual(agentError);
+		expect(state.streamingResponse).toBeNull();
+	});
+
+	it('shows the error and goes idle when error:agent arrives before the resumed response started', () => {
+		const { state, phase } = phaseAfter([
+			...throughTheConfirmation,
+			{ kind: 'streamErrorPublished', view: agentError },
+		]);
+
+		expect(phase).toBe('idle');
+		expect(state.streamError?.envelopeType).toBe('error:agent');
 	});
 });
 

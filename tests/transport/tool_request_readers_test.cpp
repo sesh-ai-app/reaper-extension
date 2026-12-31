@@ -637,41 +637,61 @@ TEST_CASE("the two list defaults match the input schemas' own defaults")
 	CHECK(track_request.track_guids.empty());
 }
 
-TEST_CASE("a name pattern in the two GUID-keyed track state tools is reported, not guessed")
+TEST_CASE("the two track state tools read a name pattern as a slot for resolution to fill")
 {
-	// Both readers are handed the payload alone, and only the Object Resolver can turn a
-	// pattern into a GUID. Dropping it would widen `list_tracks` to the whole project;
-	// standing in for it would have `set_track_state` call a track unknown that
-	// resolution had just proved exists.
+	// Both readers are handed the payload alone, so a pattern reads as an empty slot in
+	// its selector's position. Target resolution supplies the GUID before the handler
+	// runs; keeping the slot is what keeps every later GUID on its own selector.
 	Json listing = Json::object();
-	listing["tracks"] = Json::array({name_pattern_selector("drum bus")});
+	listing["tracks"] = Json::array(
+		{guid_selector(1), name_pattern_selector("drum bus"), guid_selector(2)});
 
-	CHECK_FALSE(fields_read("list_tracks", listing));
-	CHECK(field_problem("list_tracks", listing).find("guid") != std::string::npos);
+	ToolInputProblem listing_problem;
+	ToolInputReader<Json> listing_reader{&listing, listing_problem};
 
-	Json change = Json::object();
-	change["track"] = name_pattern_selector("lead vox");
+	const sesh_ai::daw::tools::list_tracks_request listed =
+		sesh_ai::transport::read_list_tracks_fields(listing_reader);
+
+	CHECK_FALSE(listing_problem.anything_recorded());
+	REQUIRE(listed.track_guids.size() == 3);
+	CHECK(listed.track_guids[0] == guid_of(1));
+	CHECK(listed.track_guids[1].empty());
+	CHECK(listed.track_guids[2] == guid_of(2));
+
+	Json pattern_change = Json::object();
+	pattern_change["track"] = name_pattern_selector("lead vox");
+	pattern_change["muted"] = true;
+
+	Json guid_change = Json::object();
+	guid_change["track"] = guid_selector(3);
+	guid_change["soloed"] = true;
 
 	Json state = Json::object();
-	state["changes"] = Json::array({change});
+	state["changes"] = Json::array({pattern_change, guid_change});
 
-	CHECK_FALSE(fields_read("set_track_state", state));
+	ToolInputProblem state_problem;
+	ToolInputReader<Json> state_reader{&state, state_problem};
 
-	SECTION("and a GUID in the same position reads")
+	const sesh_ai::daw::tools::set_track_state_request changed =
+		sesh_ai::transport::read_set_track_state_fields(state_reader);
+
+	CHECK_FALSE(state_problem.anything_recorded());
+	REQUIRE(changed.changes.size() == 2);
+	CHECK(changed.changes[0].track_guid.empty());
+	CHECK(changed.changes[0].muted == std::optional<bool>{true});
+	CHECK(changed.changes[1].track_guid == guid_of(3));
+
+	SECTION("and a selector that is neither is still refused")
 	{
-		Json by_guid = Json::object();
-		by_guid["tracks"] = Json::array({guid_selector(1), guid_selector(2)});
+		Json neither = Json::object();
+		neither["tracks"] = Json::array({Json::object()});
 
-		ToolInputProblem problem;
-		ToolInputReader<Json> reader{&by_guid, problem};
+		CHECK_FALSE(fields_read("list_tracks", neither));
 
-		const sesh_ai::daw::tools::list_tracks_request request =
-			sesh_ai::transport::read_list_tracks_fields(reader);
+		Json empty_pattern = Json::object();
+		empty_pattern["tracks"] = Json::array({name_pattern_selector("")});
 
-		CHECK_FALSE(problem.anything_recorded());
-		REQUIRE(request.track_guids.size() == 2);
-		CHECK(request.track_guids[0] == guid_of(1));
-		CHECK(request.track_guids[1] == guid_of(2));
+		CHECK_FALSE(fields_read("list_tracks", empty_pattern));
 	}
 }
 

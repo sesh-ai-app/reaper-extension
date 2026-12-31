@@ -41,8 +41,10 @@
 // Driven against nlohmann/json, because a stand-in document is exactly what this file
 // exists not to trust.
 
+#include <array>
 #include <cstddef>
 #include <string>
+#include <string_view>
 #include <vector>
 
 #include <catch2/catch_test_macros.hpp>
@@ -60,6 +62,7 @@
 	#include <entry/tool_payload_codecs.h>
 	#include <transport/schema_validator.h>
 
+	#include "../transport/tool_call_contract_fixture.h"
 	#include "composition_test_doubles.h"
 #endif
 
@@ -92,14 +95,29 @@ namespace {
 
 	using Codec = ToolCallPayloadCodec<StubInboundEnvelope, Json>;
 
+	// A call with no input, wrapped the way the Tool Relay wraps every call:
+	// `{ toolName, parameters }`.
 	StubInboundEnvelope a_tool_call(std::string tool_name, std::string request_id)
 	{
 		StubInboundEnvelope envelope;
 		envelope.type = "request:" + tool_name;
 		envelope.request_id = std::move(request_id);
+		envelope.payload["toolName"] = tool_name;
+		envelope.payload["parameters"] = Json::object();
 
 		return envelope;
 	}
+
+	// The codes and sentences every family uses to report a call whose input it could
+	// not read. A response carrying any of them answered a question about the envelope,
+	// not about the session.
+	constexpr std::array<std::string_view, 5> unreadable_input_markers{{
+		"missing_tool_input",
+		"_input_unreadable",
+		"this build could not read",
+		"carried no input this build could read",
+		"carried no readable input object"
+	}};
 
 	// The nine REAPER-backed adapters, replaced, and the registry composed over them.
 	//
@@ -363,6 +381,48 @@ TEST_CASE("a composed build dispatches rather than reporting the tool unavailabl
 		REQUIRE(router.executed_call_count() == 0);
 		REQUIRE_FALSE(response.tool_is_known);
 		REQUIRE(response.payload.is_null());
+	}
+}
+
+TEST_CASE("every tool call the server sends reaches its handler with its input", "[codecs][contract]")
+{
+	// The envelopes are the server's, from `tests/fixtures/tool-call-requests.json`, and
+	// the codecs are the ones the extension ships. The hosts are stubs, so most of these
+	// calls are refused or fail against an empty project, which is fine. What none of
+	// them may do is report that the input could not be read, which is how every call
+	// failed when this build read tool input from the payload root.
+	const sesh_ai_tests::ToolCallContractFixture fixture =
+		sesh_ai_tests::load_tool_call_contract_fixture();
+
+	INFO(fixture.problem);
+	REQUIRE(fixture.problem.empty());
+	REQUIRE_FALSE(fixture.calls.empty());
+
+	for (const sesh_ai_tests::ContractToolCall& call : fixture.calls) {
+		RealCodecRegistry composed{build_tool_payload_codecs<Json>()};
+
+		ExecutorToolCallRouter<StubInboundEnvelope, Json> router{
+			composed.executor(),
+			build_tool_call_codec<StubInboundEnvelope, Json>()
+		};
+
+		StubInboundEnvelope envelope;
+		envelope.type = call.envelope.type;
+		envelope.request_id = call.envelope.request_id;
+		envelope.payload = call.envelope.payload;
+
+		const sesh_ai::transport::ToolCallResponse<Json> response =
+			router.execute_tool_call(call.tool_name, envelope);
+
+		const std::string answered = response.payload.dump();
+
+		INFO("request: " << call.envelope.request_id << " response: " << answered);
+		REQUIRE(response.tool_is_known);
+		REQUIRE(response.payload.is_object());
+
+		for (const std::string_view marker : unreadable_input_markers) {
+			CHECK(answered.find(marker) == std::string::npos);
+		}
 	}
 }
 

@@ -49,7 +49,7 @@ export const panelBridgeMessageNamespace = 'panel:';
  * carried by `schemas/MANIFEST.json`. Asserted against the manifest by the suite, so a
  * regenerated bundle that moved a field is visible here rather than at runtime.
  */
-export const vendoredSchemaProtocolVersion = 'db55ceaee37f';
+export const vendoredSchemaProtocolVersion = 'c7fff5c18226';
 
 // ---------------------------------------------------------------------------
 // Protocol payloads, carried verbatim

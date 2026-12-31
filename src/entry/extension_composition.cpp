@@ -542,7 +542,13 @@ namespace sesh_ai::entry {
 						write_main_thread_log_line_,
 						dependencies.settings.problems,
 						dependencies.write_main_thread_information_line
-					)
+					),
+					// Routine lines, so the information writer — or the warning writer when
+					// there is none, which is what `ComposedExtensionDependencies` says an
+					// empty information writer means.
+					dependencies.write_main_thread_information_line
+						? dependencies.write_main_thread_information_line
+						: write_main_thread_log_line_
 				};
 			}
 

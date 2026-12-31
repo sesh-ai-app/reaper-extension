@@ -174,7 +174,8 @@ namespace {
 						&text_validator,
 						[this](std::string_view line) { main_thread_log_lines.emplace_back(line); },
 						setting_problems
-					)
+					),
+					[this](std::string_view line) { main_thread_log_lines.emplace_back(line); }
 				},
 				sesh_ai::transport::ToolRequestReader{},
 				sesh_ai::transport::ToolResultWriter<Json>{}

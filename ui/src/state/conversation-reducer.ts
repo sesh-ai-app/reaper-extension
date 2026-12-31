@@ -22,6 +22,16 @@
  * producer is looking at a complete answer.
  *
  * ---------------------------------------------------------------------------
+ * A response is a message, and a turn can hold more than one
+ *
+ * When the agent pauses for a confirmation, the server stops the response (`tool_use`), and
+ * after the producer answers it streams the continuation on the same `turnId` under a new
+ * `messageId`. The presenter publishes the continuation as a new response, and this files
+ * each one under its own `messageId`: the first when its stop arrives, the second when its
+ * own does. A response that is superseded while still streaming here is filed with the text
+ * it had, because the presenter has already moved on from it.
+ *
+ * ---------------------------------------------------------------------------
  * A resolution dismisses the prompt holding its `requestId`, and no other
  *
  * `ConfirmationResolutionView` is keyed by `requestId` rather than meaning "the current
@@ -254,6 +264,25 @@ function withFinishedResponse(
 	return replaced;
 }
 
+/**
+ * True when `next` is a different response from the one streaming on screen, and the one on
+ * screen has text worth keeping. A response is its `messageId` (or its `turnId` when it has
+ * none): one turn can hold two, because the response after a confirmation streams on the same
+ * turn under a new message. An empty streaming response has nothing to file.
+ */
+function supersedesStreamingResponse(
+	current: AgentResponseView | null,
+	next: AgentResponseView,
+): current is AgentResponseView {
+	if (current === null || current.state !== 'streaming' || current.text.length === 0) {
+		return false;
+	}
+
+	const currentIdentifier = assistantMessageIdentifierFor(current);
+
+	return currentIdentifier.length > 0 && currentIdentifier !== assistantMessageIdentifierFor(next);
+}
+
 export function conversationReducer(
 	state: ConversationState,
 	action: ConversationAction,
@@ -290,16 +319,27 @@ export function conversationReducer(
 				return { ...state, streamingResponse: null, conversationId };
 			}
 
+			// A view for another message while one is still streaming here: the presenter
+			// moved on — to the continuation it streams after a confirmation, on the same
+			// turn under a new `messageId`, or to a new turn — and the stop for the one on
+			// screen was missed. The presenter no longer holds that text, so it is filed
+			// now rather than replaced and lost.
+			const messages = supersedesStreamingResponse(state.streamingResponse, view)
+				? withFinishedResponse(state.messages, state.streamingResponse)
+				: state.messages;
+
 			if (view.state === 'ended') {
 				return {
 					...state,
-					messages: withFinishedResponse(state.messages, view),
+					messages: withFinishedResponse(messages, view),
 					streamingResponse: null,
 					conversationId,
 				};
 			}
 
-			return { ...state, streamingResponse: view, conversationId };
+			return {
+				...state, messages, streamingResponse: view, conversationId,
+			};
 		}
 
 		case 'confirmationPending':

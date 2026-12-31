@@ -10,6 +10,15 @@
 			"description": "Name of the open REAPER project file, without path or extension.",
 			"maxLength": 512
 		},
+		"platform": {
+			"type": "string",
+			"description": "Operating system the producer's REAPER is running on, so the agent names the keyboard shortcut the producer actually has: Cmd+Z on macOS, Ctrl+Z on Windows and Linux. Fixed when the extension is compiled rather than read from REAPER, because each extension binary is built for exactly one platform. Required because without it the agent has to guess, and a Windows shortcut given to a Mac user is an instruction that does nothing.",
+			"enum": [
+				"macos",
+				"windows",
+				"linux"
+			]
+		},
 		"tempo": {
 			"type": "number",
 			"description": "Project tempo in beats per minute at the start of the timeline.",
@@ -119,6 +128,7 @@
 	},
 	"required": [
 		"projectName",
+		"platform",
 		"tempo",
 		"timeSignature",
 		"sampleRate",

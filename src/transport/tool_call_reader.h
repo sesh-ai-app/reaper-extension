@@ -8,7 +8,14 @@
 //   - the tool name and the request identifier, copied off the envelope;
 //   - every track the call addresses, as selectors, in a fixed per-tool order;
 //   - the four acknowledgement fields the refusal schema names;
-//   - the payload itself, which the executor carries as a pointer it never dereferences.
+//   - the tool's input, which the executor carries as a pointer it never dereferences.
+//
+// The input is the payload's `parameters` object, not the payload itself. Every tool
+// call arrives as `{ toolName, parameters }` (`messages/tool-call-request.schema.json`
+// in the monorepo), one shape for all 42 tools; `read_tool_call_parameters` unwraps it
+// and everything below reads the unwrapped object. `tests/fixtures/
+// tool-call-requests.json` is what the server actually sends, generated from its Tool
+// Relay, and `tests/transport/tool_call_contract_test.cpp` reads every envelope in it.
 //
 // The typed argument each handler takes is the other half and lives in
 // `tool_request_readers.h`. This file reads what the *framework* needs, which is
@@ -293,9 +300,9 @@ namespace sesh_ai::transport {
 
 		if (tool_name == daw::tools::set_track_state_tool_name) {
 			// One selector per entry of `changes`, in the order the entries were
-			// supplied. The handler's own request holds GUIDs and never sees these — see
-			// `tool_request_readers.h` on why — but resolution still runs, which is what
-			// refuses an entry naming a pattern that matches no track or several.
+			// supplied. Resolution refuses the call when any entry's selector matches no
+			// track or several; otherwise the handler takes resolved target `n` as
+			// entry `n`'s track (`track_state_tools.h`, `take_resolved_track_guids`).
 			const JsonValue* const changes = reader.optional_array("changes");
 
 			if (changes == nullptr) {
@@ -348,9 +355,73 @@ namespace sesh_ai::transport {
 		bool payload_was_readable() const { return payload_problem.empty(); }
 	};
 
+	// The two payload properties `messages/tool-call-request.schema.json` names. Spelled
+	// once, beside the one function that reads them.
+	inline constexpr const char* tool_call_tool_name_property = "toolName";
+	inline constexpr const char* tool_call_parameters_property = "parameters";
+
+	// The tool's input out of a `request:<tool_name>` payload, or null with the reason
+	// written to `problem`.
+	//
+	// The payload is `{ toolName, parameters }` for every one of the 42 tools, and the
+	// input is `parameters` — never the payload root. Reading the root is what this build
+	// once did, and it turned every call into "carried no readable input object": the
+	// root's two properties are not any tool's fields. The Tool Relay validates the
+	// wrapper against that schema before it sends, which is why this reads it rather than
+	// validating it; the schema is not in the bundle (see `envelope_codec.h` on tool
+	// calls not being validated on the way in).
+	//
+	// A `toolName` naming a different tool than the envelope type is refused rather than
+	// believed either way. The type is what routed the call here, and a payload that
+	// disagrees with it is one this build cannot be sure it is reading correctly.
+	template <typename JsonValue>
+	const JsonValue* read_tool_call_parameters(
+		std::string_view tool_name,
+		const JsonValue& payload,
+		std::string& problem)
+	{
+		ToolInputProblem wrapper_problem;
+		ToolInputReader<JsonValue> wrapper_reader{&payload, wrapper_problem};
+
+		if (!wrapper_reader.is_readable_object()) {
+			problem = "this call's payload is not an object, so it carries no parameters";
+
+			return nullptr;
+		}
+
+		const std::optional<std::string> named_tool =
+			wrapper_reader.optional_string(tool_call_tool_name_property);
+
+		if (named_tool.has_value() && *named_tool != tool_name) {
+			problem = "this call's payload names the tool \"" + *named_tool
+				+ "\", which is not the tool its envelope type routed it to";
+
+			return nullptr;
+		}
+
+		if (!wrapper_reader.has(tool_call_parameters_property)) {
+			problem = "this call's payload carries no \"parameters\" object, which is where a "
+				"tool call's input is";
+
+			return nullptr;
+		}
+
+		const JsonValue* const parameters =
+			wrapper_reader.optional_object(tool_call_parameters_property);
+
+		if (wrapper_reader.anything_recorded()) {
+			problem = wrapper_problem.description();
+
+			return nullptr;
+		}
+
+		return parameters;
+	}
+
 	// Reads one inbound tool call envelope.
 	//
-	// `validated_input` points into the envelope, which the caller owns: the Message
+	// `validated_input` points at the payload's `parameters`, inside the envelope, which
+	// the caller owns: the Message
 	// Dispatcher holds the envelope for the whole dispatch, and `tool_call` has nowhere
 	// to own a copy. A `tool_call` therefore does not outlive the envelope it was read
 	// from, which is how `ExecutorToolCallRouter` already uses it.
@@ -364,10 +435,17 @@ namespace sesh_ai::transport {
 		outcome.call.tool_name = std::string{tool_name};
 		outcome.call.request_id = inbound_envelope.request_id;
 
-		const JsonValue& payload = inbound_envelope.payload;
+		const JsonValue* const parameters = read_tool_call_parameters(
+			tool_name,
+			inbound_envelope.payload,
+			outcome.payload_problem);
+
+		if (parameters == nullptr) {
+			return outcome;
+		}
 
 		ToolInputProblem problem;
-		ToolInputReader<JsonValue> reader{&payload, problem};
+		ToolInputReader<JsonValue> reader{parameters, problem};
 
 		if (!reader.is_readable_object()) {
 			outcome.payload_problem = "this call's input is not an object, so it carries no fields";
@@ -390,7 +468,7 @@ namespace sesh_ai::transport {
 			return outcome;
 		}
 
-		outcome.call.validated_input = &payload;
+		outcome.call.validated_input = parameters;
 		outcome.call.track_selectors = std::move(selectors);
 		outcome.call.confirmed_track_selection = flags.confirmed_track_selection;
 		outcome.call.confirmed_signal_cycle = flags.confirmed_signal_cycle;

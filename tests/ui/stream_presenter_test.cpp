@@ -634,6 +634,269 @@ TEST_CASE("a duplicate stop is ignored", "[ui][stream]")
 	REQUIRE(presenter.rendered_text() == "assembled");
 }
 
+// ---------------------------------------------------------------------------
+// A turn with a confirmation in it: stop(T, M1), start(T, M2), deltas, stop(T, M2)
+// ---------------------------------------------------------------------------
+
+namespace {
+
+	constexpr std::string_view continuation_message_id{"01HZK8QW0RMESSAGETWO"};
+
+	// The first leg of a turn that paused for a confirmation: a start, one delta, and
+	// the `tool_use` stop the server sends before asking the producer.
+	void stream_paused_first_leg(StreamPresenter& presenter)
+	{
+		presenter.handle_agent_response_start(conversation_id, turn_id, message_id);
+		push_delta(presenter, 0, "I'll ask before adding them.");
+		presenter.handle_agent_response_stop(
+			conversation_id,
+			turn_id,
+			message_id,
+			"I'll ask before adding them.",
+			std::optional<std::string>{"tool_use"},
+			1
+		);
+	}
+
+	ResponseDeltaOutcome push_continuation_delta(
+		StreamPresenter& presenter,
+		long long sequence,
+		std::string_view text)
+	{
+		return presenter.handle_agent_response_delta(
+			conversation_id,
+			turn_id,
+			continuation_message_id,
+			sequence,
+			text
+		);
+	}
+
+	StubInboundEnvelope an_agent_error(std::string_view code, std::string_view error_turn_id)
+	{
+		StubInboundEnvelope error;
+		error.type = "error:agent";
+		error.payload.members.emplace("code", StubJsonValue::of_string(code));
+		error.payload.members.emplace("message", StubJsonValue::of_string("Sesh AI could not finish that request."));
+		error.payload.members.emplace("conversationId", StubJsonValue::of_string(conversation_id));
+
+		if (!error_turn_id.empty()) {
+			error.payload.members.emplace("turnId", StubJsonValue::of_string(error_turn_id));
+		}
+
+		return error;
+	}
+
+}
+
+TEST_CASE("the continuation after a confirmation is rendered as a new response in the same turn", "[ui][stream][confirmation]")
+{
+	StreamPresenter presenter;
+	stream_paused_first_leg(presenter);
+
+	REQUIRE(presenter.response_state() == ResponseStreamState::ended);
+
+	const ResponseStartOutcome resumed = presenter.handle_agent_response_start(
+		conversation_id,
+		turn_id,
+		continuation_message_id
+	);
+
+	REQUIRE(resumed.opened_response);
+	REQUIRE(resumed.continued_turn_with_new_message);
+	REQUIRE(!resumed.ignored_duplicate_start);
+	REQUIRE(!resumed.superseded_previous_turn);
+	REQUIRE(!resumed.superseded_previous_message);
+	REQUIRE(presenter.response_state() == ResponseStreamState::streaming);
+	REQUIRE(presenter.current_response().message_id == std::string{continuation_message_id});
+	REQUIRE(presenter.rendered_text().empty());
+
+	// The continuation's sequence numbers start again at zero, because the server's
+	// relay counter is per invocation.
+	const ResponseDeltaOutcome delta = push_continuation_delta(presenter, 0, "Added three mono tracks.");
+
+	REQUIRE(delta.applied);
+	REQUIRE(delta.disposition == DeltaDisposition::applied_in_order);
+	REQUIRE(presenter.rendered_text() == "Added three mono tracks.");
+
+	const ResponseStopOutcome stop = presenter.handle_agent_response_stop(
+		conversation_id,
+		turn_id,
+		continuation_message_id,
+		"Added three mono tracks.",
+		std::optional<std::string>{"end_turn"},
+		1
+	);
+
+	REQUIRE(stop.accepted);
+	REQUIRE(!stop.ignored_duplicate_stop);
+	REQUIRE(stop.delta_count_matched);
+
+	const ResponseView view = presenter.current_response();
+
+	REQUIRE(view.state == ResponseStreamState::ended);
+	REQUIRE(view.turn_id == std::string{turn_id});
+	REQUIRE(view.message_id == std::string{continuation_message_id});
+	REQUIRE(view.text == "Added three mono tracks.");
+	REQUIRE(*view.stop_reason == "end_turn");
+}
+
+TEST_CASE("a continuation whose start was missed is opened from its first delta", "[ui][stream][confirmation]")
+{
+	StreamPresenter presenter;
+	stream_paused_first_leg(presenter);
+
+	const ResponseDeltaOutcome delta = push_continuation_delta(presenter, 0, "Added them.");
+
+	REQUIRE(delta.applied);
+	REQUIRE(delta.opened_response_implicitly);
+	REQUIRE(delta.continued_turn_with_new_message);
+	REQUIRE(presenter.current_response().message_id == std::string{continuation_message_id});
+	REQUIRE(presenter.rendered_text() == "Added them.");
+}
+
+TEST_CASE("a replay of a message the turn already stopped is still ignored", "[ui][stream][confirmation]")
+{
+	StreamPresenter presenter;
+	stream_paused_first_leg(presenter);
+
+	SECTION("a duplicate start for the stopped message, before the continuation")
+	{
+		const ResponseStartOutcome replay =
+			presenter.handle_agent_response_start(conversation_id, turn_id, message_id);
+
+		REQUIRE(replay.ignored_duplicate_start);
+		REQUIRE(!replay.opened_response);
+		REQUIRE(presenter.rendered_text() == "I'll ask before adding them.");
+	}
+
+	SECTION("the first message's start, delta, and stop, while the continuation streams")
+	{
+		presenter.handle_agent_response_start(conversation_id, turn_id, continuation_message_id);
+		push_continuation_delta(presenter, 0, "Adding.");
+
+		const std::uint64_t before = presenter.state_revision();
+
+		const ResponseStartOutcome replayed_start =
+			presenter.handle_agent_response_start(conversation_id, turn_id, message_id);
+		const ResponseDeltaOutcome replayed_delta = push_delta(presenter, 0, "I'll ask before adding them.");
+		const ResponseStopOutcome replayed_stop = push_stop(presenter, "I'll ask before adding them.", 1);
+
+		REQUIRE(replayed_start.ignored_duplicate_start);
+		REQUIRE(replayed_delta.disposition == DeltaDisposition::ignored_after_stop);
+		REQUIRE(replayed_stop.ignored_duplicate_stop);
+
+		// Nothing moved, so nothing is republished, and the continuation is intact.
+		REQUIRE(presenter.state_revision() == before);
+		REQUIRE(presenter.current_response().message_id == std::string{continuation_message_id});
+		REQUIRE(presenter.rendered_text() == "Adding.");
+		REQUIRE(presenter.response_state() == ResponseStreamState::streaming);
+	}
+
+	SECTION("a duplicate start for the continuation itself")
+	{
+		presenter.handle_agent_response_start(conversation_id, turn_id, continuation_message_id);
+		push_continuation_delta(presenter, 0, "Adding.");
+
+		const ResponseStartOutcome replay =
+			presenter.handle_agent_response_start(conversation_id, turn_id, continuation_message_id);
+
+		REQUIRE(replay.ignored_duplicate_start);
+		REQUIRE(presenter.rendered_text() == "Adding.");
+	}
+}
+
+TEST_CASE("an error:* envelope for the open turn ends the response", "[ui][stream][error]")
+{
+	StreamPresenter presenter;
+	stream_paused_first_leg(presenter);
+	presenter.handle_agent_response_start(conversation_id, turn_id, continuation_message_id);
+
+	SECTION("naming the turn: the response ends, keeping its text, and the error is recorded")
+	{
+		push_continuation_delta(presenter, 0, "Adding");
+
+		const StreamEnvelopeOutcome outcome = presenter.handle(an_agent_error("stream_failed", turn_id));
+
+		REQUIRE(outcome.recognised);
+		REQUIRE(outcome.error.has_value());
+		REQUIRE(outcome.error->recorded);
+		REQUIRE(outcome.error->ended_open_response);
+		REQUIRE(presenter.response_state() == ResponseStreamState::ended);
+		REQUIRE(presenter.rendered_text() == "Adding");
+		REQUIRE(!presenter.current_response().stop_reason.has_value());
+		REQUIRE(presenter.last_stream_error()->code == "stream_failed");
+		REQUIRE(presenter.last_stream_error()->envelope_type == "error:agent");
+
+		// A stop that does arrive afterwards still carries the server's text.
+		const ResponseStopOutcome late_stop = presenter.handle_agent_response_stop(
+			conversation_id,
+			turn_id,
+			continuation_message_id,
+			"Adding the tracks failed.",
+			std::nullopt,
+			1
+		);
+
+		REQUIRE(late_stop.accepted);
+		REQUIRE(presenter.rendered_text() == "Adding the tracks failed.");
+	}
+
+	SECTION("naming no turn but the open conversation: the response ends")
+	{
+		const StreamEnvelopeOutcome outcome = presenter.handle(an_agent_error("stream_failed", ""));
+
+		REQUIRE(outcome.error->ended_open_response);
+		REQUIRE(presenter.response_state() == ResponseStreamState::ended);
+	}
+
+	SECTION("naming another turn: the response keeps streaming")
+	{
+		const StreamEnvelopeOutcome outcome = presenter.handle(an_agent_error("stream_failed", other_turn_id));
+
+		REQUIRE(outcome.error->recorded);
+		REQUIRE(!outcome.error->ended_open_response);
+		REQUIRE(presenter.response_state() == ResponseStreamState::streaming);
+	}
+}
+
+TEST_CASE("an ignored stream envelope is described for the log by kind, turn, and message", "[ui][stream][log]")
+{
+	StreamPresenter presenter;
+	stream_paused_first_leg(presenter);
+
+	StubInboundEnvelope replayed_start;
+	replayed_start.type = std::string{agent_response_start_envelope_type};
+	replayed_start.payload.members.emplace("conversationId", StubJsonValue::of_string(conversation_id));
+	replayed_start.payload.members.emplace("turnId", StubJsonValue::of_string(turn_id));
+	replayed_start.payload.members.emplace("messageId", StubJsonValue::of_string(message_id));
+
+	const std::optional<std::string> ignored =
+		sesh_ai::ui::describe_ignored_stream_envelope(presenter.handle(replayed_start));
+
+	REQUIRE(ignored.has_value());
+	REQUIRE(ignored->find("stream:agent_response_start") != std::string::npos);
+	REQUIRE(ignored->find("duplicate start") != std::string::npos);
+	REQUIRE(ignored->find(std::string{turn_id}) != std::string::npos);
+	REQUIRE(ignored->find(std::string{message_id}) != std::string::npos);
+
+	// An applied envelope has no line.
+	StubInboundEnvelope continuation = replayed_start;
+	continuation.payload.members.at("messageId") = StubJsonValue::of_string(continuation_message_id);
+
+	REQUIRE(!sesh_ai::ui::describe_ignored_stream_envelope(presenter.handle(continuation)).has_value());
+
+	// An error is described by its code, and never by its message.
+	const StreamEnvelopeOutcome error_outcome = presenter.handle(an_agent_error("stream_failed", turn_id));
+	const std::optional<std::string> error_line =
+		sesh_ai::ui::describe_error_envelope(error_outcome, presenter.last_stream_error());
+
+	REQUIRE(error_line.has_value());
+	REQUIRE(error_line->find("error:agent") != std::string::npos);
+	REQUIRE(error_line->find("stream_failed") != std::string::npos);
+	REQUIRE(error_line->find("could not finish") == std::string::npos);
+}
+
 TEST_CASE("the ingest endpoint and publish token are presented in full plaintext", "[ui][stream][ivs]")
 {
 	StreamPresenter presenter;

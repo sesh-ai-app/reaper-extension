@@ -191,6 +191,69 @@ describe('the streamed response', () => {
 	});
 });
 
+describe('a turn that paused for a confirmation', () => {
+	// The server stops the first response with `tool_use`, then streams the continuation on
+	// the same turn under a new message identifier.
+	const pausedFirstLeg: AgentResponseView = {
+		...streamingResponse,
+		state: 'ended',
+		text: 'I will ask before adding them.',
+		missingSequences: [],
+		textMayBeIncomplete: false,
+		stopReason: 'tool_use',
+	};
+
+	const continuation: AgentResponseView = {
+		...streamingResponse,
+		messageId: 'message-2',
+		text: '',
+		appliedDeltaCount: 0,
+		missingSequences: [],
+		textMayBeIncomplete: false,
+	};
+
+	it('files the continuation as a second response in the same turn', () => {
+		const state = applyAll([
+			{ kind: 'agentResponsePublished', view: pausedFirstLeg },
+			{ kind: 'agentResponsePublished', view: continuation },
+			{ kind: 'agentResponsePublished', view: { ...continuation, text: 'Added three mono tracks.', appliedDeltaCount: 1 } },
+			{
+				kind: 'agentResponsePublished',
+				view: {
+					...continuation, state: 'ended', text: 'Added three mono tracks.', appliedDeltaCount: 1, stopReason: 'end_turn',
+				},
+			},
+		]);
+
+		expect(state.streamingResponse).toBeNull();
+		expect(state.messages).toHaveLength(2);
+		expect(state.messages[0]).toMatchObject({ id: 'message-1', turnId: 'turn-1', stopReason: 'tool_use' });
+		expect(state.messages[1]).toMatchObject({ id: 'message-2', turnId: 'turn-1', text: 'Added three mono tracks.' });
+	});
+
+	it('keeps a response that was still streaming here when the next one began', () => {
+		// The stop for the first message was missed. The presenter has moved on, so the text
+		// on screen is filed rather than lost.
+		const state = applyAll([
+			{ kind: 'agentResponsePublished', view: streamingResponse },
+			{ kind: 'agentResponsePublished', view: { ...continuation, text: 'Adding' } },
+		]);
+
+		expect(state.messages).toHaveLength(1);
+		expect(state.messages[0]).toMatchObject({ id: 'message-1', text: 'Adding a drum bus' });
+		expect(state.streamingResponse).toMatchObject({ messageId: 'message-2', text: 'Adding' });
+	});
+
+	it('does not file anything when the next view is the same response', () => {
+		const state = applyAll([
+			{ kind: 'agentResponsePublished', view: streamingResponse },
+			{ kind: 'agentResponsePublished', view: { ...streamingResponse, text: 'Adding a drum bus now' } },
+		]);
+
+		expect(state.messages).toHaveLength(0);
+	});
+});
+
 describe('the transcript', () => {
 	it('holds the prompt the producer sent, verbatim', () => {
 		const state = conversationReducer(initialConversationState, {
